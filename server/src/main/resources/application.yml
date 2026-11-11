@@ -1,0 +1,185 @@
+server:
+  port: ${SERVER_PORT:18090}
+
+logging:
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%X{traceId:-no-trace}] %logger{28} - %msg%n"
+  tomcat:
+    threads:
+      max: 200
+      min-spare: 20
+
+spring:
+  application:
+    name: trademall-server
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:13307}/trademall?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:root123456}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 3000
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+      password: ${REDIS_PASSWORD:redis123456}
+      database: 0
+      timeout: 3000ms
+      lettuce:
+        pool:
+          max-active: 32
+          max-idle: 16
+          min-idle: 4
+  jackson:
+    default-property-inclusion: non_null
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    # 默认不打 SQL；需要排查时用环境变量打开，例如 MYBATIS_LOG_IMPL=org.apache.ibatis.logging.stdout.StdOutImpl
+    log-impl: ${MYBATIS_LOG_IMPL:org.apache.ibatis.logging.nologging.NoLoggingImpl}
+  global-config:
+    db-config:
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+rocketmq:
+  name-server: ${ROCKETMQ_NAMESERVER:localhost:9877}
+  producer:
+    group: trademall-producer
+    send-message-timeout: 3000
+    retry-times-when-send-failed: 3
+
+trademall:
+  # 外部 Agent 服务（只读接口 /api/agent/**）的鉴权配置。
+  # 不给默认值：未配置令牌时这组接口整体 401，而不是对外开放（fail-closed）。
+  agent:
+    service-token: ${AGENT_SERVICE_TOKEN:}
+  jwt:
+    # 无内置默认值：必须由环境变量 JWT_SECRET 提供至少 32 字节的随机串，未配置或过短会在启动期直接失败（见 JwtUtil#validateSecret）
+    secret: ${JWT_SECRET:}
+    expire-hours: 24
+  cache:
+    # 活动详情缓存的逻辑过期时间（秒）：过期后由后台线程异步重建，请求不阻塞
+    activity-logic-expire-seconds: 60
+    # 空值缓存 TTL（秒）：防止不存在的活动反复打到数据库
+    null-value-ttl-seconds: 30
+    # 延迟双删的延迟时间（秒）：更新库并删缓存后再延迟删一次，
+    # 清掉并发读请求可能回填的旧值。RocketMQ 最小档位是 1 秒，所以这里按秒配
+    double-delete-delay-seconds: 5
+  seckill:
+    # 订单超时未支付的关单时间（秒）—— 生产按业务定，演示用 30 秒便于观察。
+    # 注意：RocketMQ 延迟消息只支持固定档位（1s/5s/10s/30s/1m…），这里会自动取最接近且不小于它的档位
+    order-timeout-seconds: 30
+  # 应用层 IP 黑名单：被限流的客户端在过滤器层就拒掉，不用再跑限流 Lua。
+  # 下面四个都是「策略值」，不是实测最优值 —— 生产必须按真实流量分布调（下面给的是演示默认值）。
+  blacklist:
+    # 总开关：关掉后过滤器在入口就短路、限流切面也不再累计违规，全程零 Redis 访问（读不查、写不写）
+    enabled: true
+    # 违规阈值（次）：窗口内被限流拒绝这么多次就封禁；调小=封得狠但误伤多，调大=更宽容
+    violation-threshold: 20
+    # 违规统计窗口（秒）：只统计这个时间窗内的违规次数，窗口过后计数自动过期（不是永久累积）
+    violation-window-seconds: 60
+    # 封禁时长（秒）：封禁到期自动解封，无需人工干预；压测可用启动参数覆盖成 60
+    ban-seconds: 300
+
+  # 监控告警：Actuator + Micrometer + 阈值告警引擎（见 com.trademall.monitor 包）。
+  # management 是独立的顶层配置，不在这个前缀下。
+  monitor:
+    # 监控告警总开关：关掉后引擎不读表、不判定、不发通知（/actuator 端点仍可用）
+    enabled: ${MONITOR_ENABLED:true}
+    alert:
+      # 引擎 tick 间隔：每轮读一次 Micrometer 累计值，与上一轮做差得到窗口增量
+      check-interval-millis: 30000
+      channels:
+        # 企业微信群机器人：webhook 留空 = 等同关闭，引擎连请求都不构造
+        wecom:
+          enabled: ${WECOM_ALERT_ENABLED:false}
+          webhook: ${WECOM_ALERT_WEBHOOK:}
+      rules:
+        # 对话失败率：5 分钟窗口内失败占比 > 20% 且样本 >= 10 才告警，10 分钟内不重复打扰
+        - id: ai-chat-error-rate
+          level: CRITICAL
+          kind: ERROR_RATE
+          meter: trademall.ai.chat
+          threshold: 0.2
+          window-seconds: 300
+          cooldown-seconds: 600
+          min-samples: 10
+        # 对话平均耗时：5 分钟窗口内平均 > 8 秒（模型侧劣化/下游超时）
+        - id: ai-chat-avg-latency
+          level: WARN
+          kind: AVG_LATENCY_MS
+          meter: trademall.ai.chat
+          threshold: 8000
+          window-seconds: 300
+          cooldown-seconds: 600
+          min-samples: 5
+        # 死信队列：只要有一条进 DLQ 就告警——进 DLQ 说明重试已耗尽
+        - id: mq-dlq
+          level: CRITICAL
+          kind: COUNT
+          meter: trademall.mq.dlq
+          threshold: 0
+          window-seconds: 300
+          cooldown-seconds: 300
+          min-samples: 1
+        # MQ 消费失败率：分子是 result=failure 的同名 timer
+        - id: mq-consume-error-rate
+          level: WARN
+          kind: ERROR_RATE
+          meter: trademall.mq.consume
+          threshold: 0.1
+          window-seconds: 300
+          cooldown-seconds: 600
+          min-samples: 10
+        # HTTP 5xx 占比：分母是全部请求，分子按 outcome=SERVER_ERROR 单独过滤
+        - id: http-5xx-rate
+          level: WARN
+          kind: ERROR_RATE
+          meter: http.server.requests
+          numerator-tags:
+            outcome: SERVER_ERROR
+          threshold: 0.05
+          window-seconds: 300
+          cooldown-seconds: 600
+          min-samples: 20
+        # HTTP P99 延迟：读 Micrometer 客户端时间窗快照里的 0.99 分位（毫秒），超 1.5 秒告警。
+        # 注意 percentile 不可做差，这条规则不走窗口增量：分位来自客户端环形窗口（默认约 2 分钟），
+        # 所以 window-seconds 只用于文案，它不是精确的 5 分钟分位；min-samples 取的是累计样本数门槛。
+        - id: http-p99-latency
+          level: WARN
+          kind: PERCENTILE_MS
+          meter: http.server.requests
+          percentile: 0.99
+          threshold: 1500
+          window-seconds: 300
+          cooldown-seconds: 600
+          min-samples: 50
+
+# 监控端点：/actuator/health 给探活，/actuator/metrics 给指标排查；不暴露 env/heapdump 这类敏感端点。
+# management 是独立顶层配置，与上面的业务配置不共用前缀。
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      # 对外只给 UP/DOWN，不泄露数据库地址等细节
+      show-details: never
+  metrics:
+    tags:
+      # 所有 meter 统一带 application 标签，多实例汇总时据此区分服务
+      application: trademall-server
+    distribution:
+      # 百分位只能在进程内算：服务端聚合只有 count/sum/max，拿不到分位数，所以必须由客户端发布。
+      # 快照基于环形时间窗（默认约 2 分钟），反映的是"最近两分钟左右"的尾部延迟，不是全量精确分位。
+      percentiles:
+        http.server.requests: 0.5,0.95,0.99
+        trademall.ai.chat: 0.99
+
