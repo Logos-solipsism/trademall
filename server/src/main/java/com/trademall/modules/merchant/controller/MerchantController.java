@@ -7,6 +7,7 @@ import com.trademall.modules.activity.service.ActivityService;
 import com.trademall.modules.auth.entity.SysUser;
 import com.trademall.modules.order.service.OrderService;
 import com.trademall.modules.product.service.ProductService;
+import com.trademall.modules.sku.service.SkuService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.constraints.NotBlank;
@@ -35,6 +36,7 @@ public class MerchantController {
     private final ProductService productService;
     private final ActivityService activityService;
     private final OrderService orderService;
+    private final SkuService skuService;
 
     @Operation(summary = "创建商品")
     @PostMapping("/product")
@@ -88,6 +90,29 @@ public class MerchantController {
         return R.ok(orderService.ordersOfActivity(id));
     }
 
+    @Operation(summary = "我店铺的规格（SKU）")
+    @GetMapping("/sku/mine")
+    public R<List<Map<String, Object>>> mySkus() {
+        requireMerchant();
+        return R.ok(skuService.listMine());
+    }
+
+    @Operation(summary = "为商品新增规格（同商品下规格编码唯一）")
+    @PostMapping("/product/{productId}/sku")
+    public R<Long> createSku(@PathVariable Long productId, @RequestBody @Validated SkuRequest request) {
+        requireMerchant();
+        return R.ok(skuService.create(productId, request.skuCode(), request.spec(),
+                request.price(), request.stock()));
+    }
+
+    @Operation(summary = "修改规格（价格 / 库存 / 上下架，null 表示不改）")
+    @PutMapping("/sku/{skuId}")
+    public R<Void> updateSku(@PathVariable Long skuId, @RequestBody @Validated SkuUpdateRequest request) {
+        requireMerchant();
+        skuService.update(skuId, request.price(), request.stock(), request.status());
+        return R.ok();
+    }
+
     public record ProductRequest(@NotBlank String title, String description,
                                  @NotNull Integer originPrice, String coverColor) {
     }
@@ -97,6 +122,14 @@ public class MerchantController {
                                   Integer limitPerUser,
                                   @NotNull @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime startTime,
                                   @NotNull @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime endTime) {
+    }
+
+    public record SkuRequest(@NotBlank String skuCode, Map<String, String> spec,
+                             @NotNull Integer price, @NotNull Integer stock) {
+    }
+
+    /** 三个字段都可为 null：null 表示「这一项不改」，避免商家改价时把库存一并覆盖成 0 */
+    public record SkuUpdateRequest(Integer price, Integer stock, Integer status) {
     }
 
     public record ActivityUpdateRequest(@NotNull Integer totalStock,

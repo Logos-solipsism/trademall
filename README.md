@@ -63,6 +63,18 @@ trademall/
 
 `/api/product`
 - `GET /list` 商品列表
+- `GET /{productId}/skus` 某商品的在售规格（SKU）列表
+
+`/api/cart`（买家，全部按当前登录用户隔离）
+- `GET /` 我的购物车（联查 SKU 与商品，价格库存为实时值，附 `skuAvailable`）
+- `POST /` 加入购物车（同 SKU 累加，单 SKU 上限 99）
+- `PUT /{skuId}` 改数量，`PUT /{skuId}/selected` 勾选 / 取消勾选
+- `DELETE /{skuId}` 删除一行，`DELETE /` 清空
+
+`/api/address`（买家，全部按当前登录用户隔离）
+- `GET /` 地址列表（默认地址最前）
+- `POST /` 新增，`PUT /{id}` 修改，`DELETE /{id}` 删除（逻辑删除）
+- `PUT /{id}/default` 设为默认
 
 `/api/auth`
 - `POST /register` 注册（手机号 + 密码）
@@ -77,10 +89,28 @@ trademall/
 - `GET /{orderNo}` 订单详情
 - `POST /{orderNo}/pay` 支付
 
+`/api/order/trade`（买家，普通订单：用购物车已勾选的行结算）
+- `POST /` 下单，body `{"addressId":123}`；金额 = Σ(SKU 现价 × 数量)，不叠加优惠券与运费；购物车里有多个店铺的商品时直接报错，要求分开结算
+- `GET /mine` 我的普通订单（最新 50 条），`GET /{orderNo}` 订单详情
+- `POST /{orderNo}/pay` 模拟支付，`POST /{orderNo}/cancel` 取消（仅待支付）
+- `POST /{orderNo}/confirm` 确认收货（仅已发货）
+- `POST /{orderNo}/after-sale` 申请退款，body `{"reason":"..."}`
+
 `/api/merchant`（商户）
 - `POST /product` 创建商品，`GET /product/mine` 我的商品
 - `POST /activity` 创建活动，`PUT /activity/{id}` 调整库存，`GET /activity/mine` 我的活动
 - `GET /activity/{id}/orders` 活动订单
+- `GET /sku/mine` 我店铺的规格，`POST /product/{productId}/sku` 新增规格，`PUT /sku/{skuId}` 改价 / 改库存 / 上下架
+
+`/api/merchant/after-sale`（商户，退款审批）
+- `GET /list` 本店退款申请（最新在前）
+- `POST /{afterSaleNo}/approve` 同意（APPLIED→APPROVED→REFUNDED，订单转 REFUNDED）
+- `POST /{afterSaleNo}/reject` 驳回，body `{"remark":"..."}`
+
+`/api/merchant/order`（商户，履约发货）
+- `GET /list` 本店订单（最新 50 条）
+- `POST /{orderNo}/ship` 发货（仅已支付未发货）
+- 与退款审批拆成两个 Controller，履约写入和资金审批可以各自限流
 
 `/api/agent`（外部 Agent 服务调用，需 `X-Agent-Token`）
 - `GET /health` 探活
@@ -100,8 +130,19 @@ trademall/
 - 订单超时：MQ 延时消息 + `OrderTimeoutFallbackScanner` 定时兜底扫描（依赖 `@EnableScheduling`）。
 - 缓存：活动逻辑过期 + 空值缓存 + 延迟双删（`cache` 模块与 `cache_sync_task` 表）。
 - 限流与黑名单：滑动窗口 Lua 脚本，超阈值临时封禁 IP。
-- MQ 消费指标（topic/group/result 三维）+ 三个死信监听器把消息标记 DEAD 并可人工重放。
-- 表结构：`sys_user`、`product`、`flash_activity`、`seckill_order`、`mq_consume_log`、`cache_sync_task`。
+- MQ 消费指标（topic/group/result 三维）+ 四个死信监听器把消息标记 DEAD 并可人工重放。
+- 商品拆成 SPU（`product`）+ SKU（`product_sku`）：抢购仍按 SPU 维度挂活动（`flash_activity.product_id`），普通销售才分规格。SKU 扣减走条件 UPDATE（`WHERE stock >= #{quantity}`），库存不会扣成负数；并发扣减语义靠数据库保证，未在单测中覆盖。
+- 购物车同一 SKU 再次加购是累加而非新增行（`uk_user_sku` 唯一索引兜底），单 SKU 上限 99，超出直接报错而不是静默截断；加购不预占库存，只校验并提示。
+- 收货地址「同一用户最多一个默认地址」由服务层在事务内先清后设保证（跨行不变量数据库约束表达不了）。
+- 普通订单：`trade_order` + `trade_order_item`。下单事务内校验地址归属与 SKU 在售、累加金额、逐条条件扣减库存（任一条扣不到就整单回滚并指明规格）、快照地址与规格、删掉已结算的购物车行，事务提交后才投超时关单的延迟消息——消息先发、事务后回滚，就会给一个不存在的订单关单。
+- 一单只属于一个店铺：下单时把购物车行的 SKU→SPU 商家汇总，出现第二个店铺就整单拒绝（`购物车里包含多个店铺的商品，请分开结算`），订单上落 `merchant_id`。没有做「按店铺自动拆单」，是因为拆单要连带拆金额、拆退款口径、拆运费与优惠分摊，而这个项目里每一分钱都要能对得上；让买家分开结算，一笔订单就只有一笔钱、一个商家、一条退款链路。
+- 普通订单的订单号前缀是 `TR`，秒杀订单是 `FM`，两条业务线各用各的进程内自增序列（见 `TradeOrderNoGenerator`）：共用一个生成器会让两条线互相拖慢，前缀分开后单号本身就能看出这笔钱来自哪条链路。
+- 超时关单两套机制防重：延迟消息（`topic_trade_order_timeout`）是主路径，`TradeOrderTimeoutScanner` 只兜延迟消息丢了的那几条，两者都走同一条条件 UPDATE（`WHERE status='PENDING_PAY'`），只有真改动了一行才回补库存，所以同一条订单被关三次也只回补一次。
+- 退款：一单一条（`after_sale` 的 `uk_order_no` 唯一索引 + 服务层前置校验），整单退，金额直接取订单 `total_amount`。整单退而不是部分退，是因为做部分退要引入退款明细、可退余量、多次退款的对账口径，这套东西没有支付网关的真实回调就只能靠约定，反而更容易算错账。驳回是终态（`REJECTED`）：退款单是资金凭证，允许改主意重提等于给重复打款留口子，真要再退走人工客服。
+- 订单状态机：`PENDING_PAY → PAID → SHIPPED → COMPLETED`（另有 `PENDING_PAY → CANCELLED/TIMEOUT`，`PAID/SHIPPED/COMPLETED → REFUNDED`）。发货与确认收货都是条件 UPDATE（`WHERE status='PAID'` / `WHERE status='SHIPPED'`），并发下只会有一个请求真正改到行，改不到的那次按状态冲突报错，不靠先查后改。`ship_time` / `finish_time` 由同一句 UPDATE 用 `NOW()` 写入，时间戳和状态迁移永远一致。
+- 退款审批的归属按订单判定：`after_sale.merchant_id` 只是申请时抄下的快照，商家能不能批，取决于订单自己的 `merchant_id`。如果按退款单上的快照判权，快照一旦写错或被改，A 店就能批掉 B 店的钱。
+- 退款回补库存只在订单还是 `PAID`（未发货）时做：货已经发出去了，库存早就变成了在途或已签收的实物，把它加回可售库存会让同一件货卖两次；`SHIPPED`/`COMPLETED` 的退款只退钱不动库存。
+- 表结构：`sys_user`、`product`、`flash_activity`、`seckill_order`、`mq_consume_log`、`cache_sync_task`、`product_sku`、`cart_item`、`user_address`、`trade_order`、`trade_order_item`、`after_sale`。
 
 监控与告警：Actuator + Micrometer + 阈值告警引擎（见 monitor 包）。
 

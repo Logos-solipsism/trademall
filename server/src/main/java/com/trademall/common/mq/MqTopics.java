@@ -35,6 +35,18 @@ public final class MqTopics {
     public static final String DLQ_CG_ORDER_TIMEOUT = "cg_dlq_order_timeout";
     public static final String DLQ_CG_CACHE_EVICT = "cg_dlq_cache_evict";
 
+    /*
+     * 普通订单（购物车结算）的超时关单链路：与抢购链路各走各的 topic 和消费组。
+     * 两条业务线的关单逻辑虽然都是"条件更新 + 回补库存"，但订单表、单号、超时时长都不同；
+     * 共用一条 topic 会让两边消费者互相抢消息，扩缩容时也无法独立调整。
+     */
+    /** 普通订单超时关单（延迟消息） */
+    public static final String TRADE_ORDER_TIMEOUT = "topic_trade_order_timeout";
+    public static final String CG_TRADE_ORDER_TIMEOUT = "cg_trade_order_timeout";
+    /** 普通订单超时关单消息重试耗尽 */
+    public static final String DLQ_TRADE_ORDER_TIMEOUT = "%DLQ%" + CG_TRADE_ORDER_TIMEOUT;
+    public static final String DLQ_CG_TRADE_ORDER_TIMEOUT = "cg_dlq_trade_order_timeout";
+
     private MqTopics() {
     }
 }

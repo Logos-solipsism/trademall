@@ -1,0 +1,689 @@
+package com.trademall.modules.trade.service;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.AbstractWrapper;
+import com.baomidou.mybatisplus.core.conditions.Wrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.trademall.common.context.UserContext;
+import com.trademall.common.exception.BizException;
+import com.trademall.common.mq.MqProducer;
+import com.trademall.common.mq.MqTopics;
+import com.trademall.modules.address.entity.UserAddress;
+import com.trademall.modules.address.mapper.UserAddressMapper;
+import com.trademall.modules.cart.entity.CartItem;
+import com.trademall.modules.cart.mapper.CartItemMapper;
+import com.trademall.modules.cart.vo.CartLineView;
+import com.trademall.modules.product.entity.Product;
+import com.trademall.modules.sku.entity.ProductSku;
+import com.trademall.modules.sku.mapper.ProductSkuMapper;
+import com.trademall.modules.trade.entity.AfterSale;
+import com.trademall.modules.trade.entity.TradeOrder;
+import com.trademall.modules.trade.entity.TradeOrderItem;
+import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
+import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 普通订单：金额算法、快照、清购物车只清本次那几行、以及「任何一条扣不动库存就整单失败」。
+ *
+ * <p>事务回滚本身由 Spring 保证（这里没有容器），所以能断言的是：抛错、不删购物车、不发关单消息；
+ * 状态流转全部走条件 UPDATE，单测断言的是「按哪条路径走」，真正的并发语义靠数据库行锁。
+ */
+class TradeOrderServiceTest {
+
+    private static final Long USER_ID = 1001L;
+    private static final Long SKU_A = 11L;
+    private static final Long SKU_B = 12L;
+    private static final Long SKU_UNCHECKED = 13L;
+    private static final Long MERCHANT_ID = 2001L;
+    private static final Long OTHER_MERCHANT_ID = 2002L;
+
+    private final TradeOrderMapper orderMapper = mock(TradeOrderMapper.class);
+    private final TradeOrderItemMapper itemMapper = mock(TradeOrderItemMapper.class);
+    private final CartItemMapper cartMapper = mock(CartItemMapper.class);
+    private final UserAddressMapper addressMapper = mock(UserAddressMapper.class);
+    private final ProductSkuMapper skuMapper = mock(ProductSkuMapper.class);
+    private final MqProducer mqProducer = mock(MqProducer.class);
+    private final AfterSaleService afterSaleService = mock(AfterSaleService.class);
+
+    private TradeOrderService service;
+
+    /** 没有 Spring 上下文时 MyBatis-Plus 的 lambda 列缓存是空的，手动注册表信息才能生成 SQL 片段 */
+    @BeforeAll
+    static void initTableInfo() {
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        TableInfoHelper.initTableInfo(assistant, CartItem.class);
+        TableInfoHelper.initTableInfo(assistant, TradeOrder.class);
+        TableInfoHelper.initTableInfo(assistant, TradeOrderItem.class);
+        TableInfoHelper.initTableInfo(assistant, AfterSale.class);
+        TableInfoHelper.initTableInfo(assistant, UserAddress.class);
+        TableInfoHelper.initTableInfo(assistant, ProductSku.class);
+        TableInfoHelper.initTableInfo(assistant, Product.class);
+    }
+
+    @BeforeEach
+    void setUp() {
+        service = new TradeOrderService(orderMapper, itemMapper, cartMapper, addressMapper, skuMapper,
+                mqProducer, afterSaleService);
+        ReflectionTestUtils.setField(service, "orderTimeoutSeconds", 1800);
+        UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
+    }
+
+    @AfterEach
+    void tearDown() {
+        UserContext.clear();
+    }
+
+    @Test
+    @DisplayName("下单成功：金额 = Σ(价格×数量)，地址与规格快照进订单，只删本次结算的购物车行")
+    void createOrderSnapshotsAmountAndClearsOnlyCheckedLines() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(
+                line(SKU_A, 2, 1999, 1), line(SKU_B, 1, 5000, 1), line(SKU_UNCHECKED, 3, 100, 0)));
+        when(skuMapper.decreaseStock(anyLong(), anyInt())).thenReturn(1);
+
+        Map<String, Object> summary = service.createOrder(7L);
+
+        assertEquals(8998, summary.get("totalAmount"));
+        assertEquals(2, summary.get("skuCount"));
+        assertEquals(TradeOrder.STATUS_PENDING_PAY, summary.get("status"));
+
+        ArgumentCaptor<TradeOrder> orderCaptor = ArgumentCaptor.forClass(TradeOrder.class);
+        verify(orderMapper, times(1)).insert(orderCaptor.capture());
+        TradeOrder saved = orderCaptor.getValue();
+        assertTrue(saved.getOrderNo().startsWith("TR"), "订单号前缀应为 TR：" + saved.getOrderNo());
+        assertEquals(8998, saved.getTotalAmount());
+        assertEquals(8998, saved.getPayAmount());
+        assertEquals(TradeOrder.STATUS_PENDING_PAY, saved.getStatus());
+        assertEquals(USER_ID, saved.getUserId());
+        // 一单只属于一个店铺：商家由 SKU 反查出来，下单那一刻就固定下来
+        assertEquals(MERCHANT_ID, saved.getMerchantId());
+        // 地址是快照：之后用户改了地址，历史订单不能跟着变
+        assertEquals("张三", saved.getReceiverName());
+        assertEquals("13800001111", saved.getReceiverPhone());
+        assertEquals("浙江省", saved.getProvince());
+        assertEquals("杭州市", saved.getCity());
+        assertEquals("西湖区", saved.getDistrict());
+        assertEquals("文一西路 1 号", saved.getDetail());
+
+        ArgumentCaptor<TradeOrderItem> itemCaptor = ArgumentCaptor.forClass(TradeOrderItem.class);
+        verify(itemMapper, times(2)).insert(itemCaptor.capture());
+        List<TradeOrderItem> items = itemCaptor.getAllValues();
+        assertEquals(SKU_A, items.get(0).getSkuId());
+        assertEquals(1999, items.get(0).getPrice());
+        assertEquals(2, items.get(0).getQuantity());
+        assertEquals(3998, items.get(0).getItemAmount());
+        assertEquals("SKU-A", items.get(0).getSkuCode());
+        assertEquals("红/L", items.get(0).getSpecDesc());
+        assertEquals(5000, items.get(1).getItemAmount());
+        items.forEach(item -> assertEquals(saved.getOrderNo(), item.getOrderNo()));
+
+        verify(skuMapper, times(1)).decreaseStock(SKU_A, 2);
+        verify(skuMapper, times(1)).decreaseStock(SKU_B, 1);
+        // 没勾选的行不能被结算，更不该扣库存
+        verify(skuMapper, never()).decreaseStock(eq(SKU_UNCHECKED), anyInt());
+
+        ArgumentCaptor<Wrapper<CartItem>> cartCaptor = wrapperCaptor();
+        verify(cartMapper, times(1)).delete(cartCaptor.capture());
+        String sql = sqlOf(cartCaptor.getValue());
+        assertTrue(sql.contains("user_id"), "删除购物车行必须带 user_id：" + sql);
+        assertTrue(paramsOf(cartCaptor.getValue()).containsValue(USER_ID), "user_id 取值必须是当前用户");
+        assertTrue(paramsOf(cartCaptor.getValue()).containsValue(SKU_A)
+                        && paramsOf(cartCaptor.getValue()).containsValue(SKU_B),
+                "只删本次结算的两个 SKU：" + paramsOf(cartCaptor.getValue()));
+        assertFalse(paramsOf(cartCaptor.getValue()).containsValue(SKU_UNCHECKED),
+                "未勾选的行必须留在购物车里");
+
+        // 事务提交后才发延迟消息（单测里没有事务上下文 → 直接发），bizKey 就是订单号
+        verify(mqProducer, times(1)).sendAsync(eq(MqTopics.TRADE_ORDER_TIMEOUT), eq(saved.getOrderNo()),
+                any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("地址不属于自己：直接拒绝，不建订单也不动库存")
+    void createOrderRejectsForeignAddress() {
+        when(addressMapper.selectOne(any())).thenReturn(null);
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertEquals("收货地址不存在或不属于当前用户", error.getMessage());
+        verify(orderMapper, never()).insert(any());
+        verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("购物车里没有勾选的商品：拒绝下单")
+    void createOrderRejectsEmptySelection() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(line(SKU_A, 1, 100, 0)));
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertEquals("购物车里没有勾选的商品", error.getMessage());
+        verify(orderMapper, never()).insert(any());
+    }
+
+    @Test
+    @DisplayName("某规格库存不足：整单失败，错误信息指明是哪个规格，购物车与关单消息都不动")
+    void createOrderFailsWholeOrderWhenAnyStockShort() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(
+                line(SKU_A, 1, 1999, 1), line(SKU_B, 1, 5000, 1)));
+        when(skuMapper.decreaseStock(SKU_A, 1)).thenReturn(1);
+        // 第二条扣不动：说明这个规格被别人买光了
+        when(skuMapper.decreaseStock(SKU_B, 1)).thenReturn(0);
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertTrue(error.getMessage().startsWith("规格库存不足"), error.getMessage());
+        assertTrue(error.getMessage().contains("SKU-B"), "错误信息要指明规格：" + error.getMessage());
+        // 事务回滚由 Spring 负责；这里断言的是「不继续往下做副作用」
+        verify(cartMapper, never()).delete(any());
+        verify(mqProducer, never()).sendAsync(anyString(), anyString(), any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("商品已下架（SPU status=0）：拒绝下单")
+    void createOrderRejectsOffShelfProduct() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        CartLineView offShelf = line(SKU_A, 1, 1999, 1);
+        offShelf.setProductStatus(0);
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(offShelf));
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertTrue(error.getMessage().startsWith("商品已下架"));
+        verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("SKU 已下架（status=0）：同样拒绝，即便 SPU 还在售")
+    void createOrderRejectsOffShelfSku() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        CartLineView offShelf = line(SKU_A, 1, 1999, 1);
+        offShelf.setSkuStatus(ProductSku.STATUS_OFF);
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(offShelf));
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertTrue(error.getMessage().startsWith("商品已下架"));
+        verify(orderMapper, never()).insert(any());
+    }
+
+    @Test
+    @DisplayName("未登录下单：401，不查地址也不查购物车")
+    void createOrderRejectsAnonymous() {
+        UserContext.clear();
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertEquals(401, error.getCode());
+        verify(addressMapper, never()).selectOne(any());
+        verify(cartMapper, never()).selectCartLines(any());
+    }
+
+    @Test
+    @DisplayName("跨店结算：一单里混了两个店铺的商品 → 整单拒绝，不建单、不扣库存、不发关单消息")
+    void createOrderRejectsMultipleMerchants() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        CartLineView otherStore = line(SKU_B, 1, 5000, 1);
+        otherStore.setMerchantId(OTHER_MERCHANT_ID);
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(line(SKU_A, 1, 1999, 1), otherStore));
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertEquals("购物车里包含多个店铺的商品，请分开结算", error.getMessage());
+        verify(orderMapper, never()).insert(any());
+        verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
+        verify(mqProducer, never()).sendAsync(anyString(), anyString(), any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("商家缺失的购物车行（联查丢了 merchant_id）：同样拒绝，不静默塞一个空商家进订单")
+    void createOrderRejectsUnknownMerchant() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        CartLineView noMerchant = line(SKU_B, 1, 5000, 1);
+        noMerchant.setMerchantId(null);
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(noMerchant));
+
+        BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
+
+        assertEquals("购物车里包含多个店铺的商品，请分开结算", error.getMessage());
+        verify(orderMapper, never()).insert(any());
+        verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("我的订单：只查当前用户，倒序且限制 50 条")
+    void myOrdersFiltersByUserAndLimits() {
+        when(orderMapper.selectList(any())).thenReturn(List.of(order(SKU_A, TradeOrder.STATUS_PAID)));
+
+        List<Map<String, Object>> result = service.myOrders();
+
+        assertEquals(1, result.size());
+        ArgumentCaptor<Wrapper<TradeOrder>> captor = orderCaptor();
+        verify(orderMapper, times(1)).selectList(captor.capture());
+        String sql = sqlOf(captor.getValue());
+        assertTrue(sql.contains("user_id"), "我的订单必须按 user_id 过滤：" + sql);
+        assertTrue(sql.toLowerCase().contains("order by"), "必须按时间倒序：" + sql);
+        assertTrue(sql.contains("limit 50"), "不做分页，按上限截断：" + sql);
+        assertTrue(paramsOf(captor.getValue()).containsValue(USER_ID));
+    }
+
+    @Test
+    @DisplayName("订单详情：订单不存在 404")
+    void detailRejectsMissingOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(null);
+
+        BizException error = assertThrows(BizException.class, () -> service.detailOfMine("TR-NONE"));
+
+        assertEquals(404, error.getCode());
+    }
+
+    @Test
+    @DisplayName("订单详情：别人的订单 403，且不读明细")
+    void detailRejectsOtherUsersOrder() {
+        TradeOrder other = order(SKU_A, TradeOrder.STATUS_PAID);
+        other.setUserId(9999L);
+        when(orderMapper.selectOne(any())).thenReturn(other);
+
+        BizException error = assertThrows(BizException.class, () -> service.detailOfMine(other.getOrderNo()));
+
+        assertEquals(403, error.getCode());
+        assertEquals("无权查看该订单", error.getMessage());
+        verify(itemMapper, never()).selectList(any());
+    }
+
+    @Test
+    @DisplayName("订单详情：明细随详情一起返回")
+    void detailIncludesItems() {
+        TradeOrder mine = order(SKU_A, TradeOrder.STATUS_PAID);
+        when(orderMapper.selectOne(any())).thenReturn(mine);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        Map<String, Object> vo = service.detailOfMine(mine.getOrderNo());
+
+        assertEquals(mine.getOrderNo(), vo.get("orderNo"));
+        List<?> items = (List<?>) vo.get("items");
+        assertEquals(1, items.size());
+        assertEquals("红/L", ((Map<?, ?>) items.get(0)).get("specDesc"));
+        assertNotNull(vo.get("payDeadline"), "详情要带支付截止时间，前端据此显示倒计时");
+    }
+
+    @Test
+    @DisplayName("支付：PENDING_PAY 走条件更新，成功置 PAID")
+    void payMovesPendingToPaid() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.payIfPending(anyString(), anyString())).thenReturn(1);
+
+        Map<String, Object> result = service.pay("TR-1");
+
+        assertEquals(TradeOrder.STATUS_PAID, result.get("status"));
+        ArgumentCaptor<String> tradeNo = ArgumentCaptor.forClass(String.class);
+        verify(orderMapper, times(1)).payIfPending(eq("TR-1"), tradeNo.capture());
+        assertTrue(tradeNo.getValue().startsWith("PAY"), "模拟支付流水号：" + tradeNo.getValue());
+    }
+
+    @Test
+    @DisplayName("重复支付：已 PAID 视为幂等成功，不再改库")
+    void payIsIdempotentWhenAlreadyPaid() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+
+        Map<String, Object> result = service.pay("TR-1");
+
+        assertEquals(TradeOrder.STATUS_PAID, result.get("status"));
+        assertEquals("订单已支付，无需重复支付", result.get("message"));
+        verify(orderMapper, never()).payIfPending(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("超时关单后的订单不能支付：不存在「复活」路径")
+    void payRejectsClosedOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_TIMEOUT));
+
+        BizException error = assertThrows(BizException.class, () -> service.pay("TR-1"));
+
+        assertEquals("订单已关闭（TIMEOUT），无法支付", error.getMessage());
+        verify(orderMapper, never()).payIfPending(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("支付时被并发抢先：条件更新 0 行 → 提示刷新，而不是假装成功")
+    void payDetectsConcurrentStateChange() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.payIfPending(anyString(), anyString())).thenReturn(0);
+
+        BizException error = assertThrows(BizException.class, () -> service.pay("TR-1"));
+
+        assertEquals("订单状态已变化，请刷新后查看", error.getMessage());
+    }
+
+    @Test
+    @DisplayName("用户取消：条件更新 1 行后才回补库存")
+    void cancelRestoresStockOnlyAfterConditionalUpdate() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.cancelIfPending("TR-1")).thenReturn(1);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        Map<String, Object> result = service.cancel("TR-1");
+
+        assertEquals(TradeOrder.STATUS_CANCELLED, result.get("status"));
+        verify(skuMapper, times(1)).increaseStock(SKU_A, 2);
+    }
+
+    @Test
+    @DisplayName("已支付的订单不能取消：不碰库存")
+    void cancelRejectsPaidOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+
+        BizException error = assertThrows(BizException.class, () -> service.cancel("TR-1"));
+
+        assertTrue(error.getMessage().startsWith("只有待支付的订单可以取消"), error.getMessage());
+        verify(orderMapper, never()).cancelIfPending(anyString());
+        verify(skuMapper, never()).increaseStock(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("超时关单：只有 PENDING_PAY 命中条件更新才回补库存")
+    void timeoutOrderRestoresStockWhenPending() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.timeoutIfPending("TR-1")).thenReturn(1);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        assertTrue(service.timeoutOrder("TR-1"));
+
+        verify(skuMapper, times(1)).increaseStock(SKU_A, 2);
+    }
+
+    @Test
+    @DisplayName("超时关单：已支付订单命中 0 行，绝不关单也绝不回补库存")
+    void timeoutOrderSkipsPaidOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+        when(orderMapper.timeoutIfPending("TR-1")).thenReturn(0);
+
+        assertFalse(service.timeoutOrder("TR-1"));
+
+        verify(skuMapper, never()).increaseStock(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("超时关单：已取消订单命中 0 行，不回补第二遍")
+    void timeoutOrderSkipsCancelledOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_CANCELLED));
+        when(orderMapper.timeoutIfPending("TR-1")).thenReturn(0);
+
+        assertFalse(service.timeoutOrder("TR-1"));
+
+        verify(skuMapper, never()).increaseStock(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("超时关单：订单不存在时返回 false，不抛异常（延迟消息可能先于订单可见）")
+    void timeoutOrderToleratesMissingOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(null);
+
+        assertFalse(service.timeoutOrder("TR-NONE"));
+
+        verify(orderMapper, never()).timeoutIfPending(anyString());
+    }
+
+    @Test
+    @DisplayName("确认收货：SHIPPED 走条件更新，成功置 COMPLETED")
+    void confirmReceiptMovesShippedToCompleted() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_SHIPPED));
+        when(orderMapper.confirmIfShipped("TR-1")).thenReturn(1);
+
+        Map<String, Object> result = service.confirmReceipt("TR-1");
+
+        assertEquals(TradeOrder.STATUS_COMPLETED, result.get("status"));
+        assertEquals("已确认收货", result.get("message"));
+        verify(orderMapper, times(1)).confirmIfShipped("TR-1");
+    }
+
+    @Test
+    @DisplayName("确认收货：订单还没发货 → 条件更新命中 0 行就抛错，不先查状态（并发下以 WHERE 为准）")
+    void confirmReceiptRejectsUnshippedOrder() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+        when(orderMapper.confirmIfShipped("TR-1")).thenReturn(0);
+
+        BizException error = assertThrows(BizException.class, () -> service.confirmReceipt("TR-1"));
+
+        assertEquals("只有已发货的订单可以确认收货", error.getMessage());
+        verify(orderMapper, times(1)).confirmIfShipped("TR-1");
+    }
+
+    @Test
+    @DisplayName("确认收货：别人的订单 403，不碰状态")
+    void confirmReceiptRejectsOtherUsersOrder() {
+        TradeOrder other = order(SKU_A, TradeOrder.STATUS_SHIPPED);
+        other.setUserId(9999L);
+        when(orderMapper.selectOne(any())).thenReturn(other);
+
+        BizException error = assertThrows(BizException.class, () -> service.confirmReceipt("TR-1"));
+
+        assertEquals(403, error.getCode());
+        assertEquals("无权操作该订单", error.getMessage());
+        verify(orderMapper, never()).confirmIfShipped(anyString());
+    }
+
+    @Test
+    @DisplayName("确认收货：条件更新 0 行（并发下已被退款单抢走）→ 提示状态已变化，而不是假装完成")
+    void confirmReceiptDetectsConcurrentStateChange() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_SHIPPED));
+        when(orderMapper.confirmIfShipped("TR-1")).thenReturn(0);
+
+        BizException error = assertThrows(BizException.class, () -> service.confirmReceipt("TR-1"));
+
+        assertEquals("只有已发货的订单可以确认收货", error.getMessage());
+    }
+
+    @Test
+    @DisplayName("发货：本店 PAID 订单 → 条件更新，返回 SHIPPED")
+    void shipMovesPaidToShipped() {
+        switchToMerchant(MERCHANT_ID);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+        when(orderMapper.shipIfPaid("TR-1")).thenReturn(1);
+
+        Map<String, Object> result = service.ship("TR-1");
+
+        assertEquals(TradeOrder.STATUS_SHIPPED, result.get("status"));
+        assertEquals("已发货", result.get("message"));
+        assertEquals("TR-1", result.get("orderNo"));
+        verify(orderMapper, times(1)).shipIfPaid("TR-1");
+    }
+
+    @Test
+    @DisplayName("发货：不是本店的订单 → 403「无权操作该订单」，不发不查状态")
+    void shipRejectsForeignMerchant() {
+        switchToMerchant(OTHER_MERCHANT_ID);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+
+        BizException error = assertThrows(BizException.class, () -> service.ship("TR-1"));
+
+        assertEquals(403, error.getCode());
+        assertEquals("无权操作该订单", error.getMessage());
+        verify(orderMapper, never()).shipIfPaid(anyString());
+    }
+
+    @Test
+    @DisplayName("发货：订单不存在 404")
+    void shipRejectsMissingOrder() {
+        switchToMerchant(MERCHANT_ID);
+        when(orderMapper.selectOne(any())).thenReturn(null);
+
+        BizException error = assertThrows(BizException.class, () -> service.ship("TR-NONE"));
+
+        assertEquals(404, error.getCode());
+        assertEquals("订单不存在", error.getMessage());
+    }
+
+    @Test
+    @DisplayName("发货：非 PAID（已发货/已取消）→ 条件更新 0 行，抛错而不是重复发货")
+    void shipRejectsNonPaidOrder() {
+        switchToMerchant(MERCHANT_ID);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.shipIfPaid("TR-1")).thenReturn(0);
+
+        BizException error = assertThrows(BizException.class, () -> service.ship("TR-1"));
+
+        assertEquals("只有已支付未发货的订单可以发货", error.getMessage());
+    }
+
+    @Test
+    @DisplayName("商家订单列表：只查本店（merchant_id 过滤），倒序且限制 50 条")
+    void merchantOrdersFiltersByMerchantAndLimits() {
+        switchToMerchant(MERCHANT_ID);
+        when(orderMapper.selectList(any())).thenReturn(List.of(order(SKU_A, TradeOrder.STATUS_PAID)));
+
+        List<Map<String, Object>> result = service.merchantOrders();
+
+        assertEquals(1, result.size());
+        ArgumentCaptor<Wrapper<TradeOrder>> captor = orderCaptor();
+        verify(orderMapper, times(1)).selectList(captor.capture());
+        String sql = sqlOf(captor.getValue());
+        assertTrue(sql.contains("merchant_id"), "商家订单列表必须按 merchant_id 过滤：" + sql);
+        assertTrue(sql.toLowerCase().contains("order by"), "必须按时间倒序：" + sql);
+        assertTrue(sql.contains("limit 50"), "不做分页，按上限截断：" + sql);
+        assertTrue(paramsOf(captor.getValue()).containsValue(MERCHANT_ID), "取的是当前商家：" + paramsOf(captor.getValue()));
+        assertFalse(paramsOf(captor.getValue()).containsValue(USER_ID), "不能误按 user_id 过滤");
+    }
+
+    @Test
+    @DisplayName("订单详情：带出发货与完成时间（与 payTime 同格式），未流转时是空串")
+    void detailExposesShipAndFinishTime() {
+        TradeOrder mine = order(SKU_A, TradeOrder.STATUS_COMPLETED);
+        mine.setPayTime(LocalDateTime.of(2026, 1, 2, 3, 4, 5));
+        mine.setShipTime(LocalDateTime.of(2026, 1, 3, 3, 4, 5));
+        mine.setFinishTime(LocalDateTime.of(2026, 1, 4, 3, 4, 5));
+        when(orderMapper.selectOne(any())).thenReturn(mine);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        Map<String, Object> vo = service.detailOfMine(mine.getOrderNo());
+
+        assertEquals("2026-01-03T03:04:05", vo.get("shipTime"));
+        assertEquals("2026-01-04T03:04:05", vo.get("finishTime"));
+
+        mine.setShipTime(null);
+        mine.setFinishTime(null);
+        Map<String, Object> pending = service.detailOfMine(mine.getOrderNo());
+        assertEquals("", pending.get("shipTime"));
+        assertEquals("", pending.get("finishTime"));
+    }
+
+    @Test
+    @DisplayName("退款申请入口委派给退款服务：订单侧不重复实现一套规则")
+    void applyAfterSaleDelegates() {
+        when(afterSaleService.apply("TR-1", "不想要了")).thenReturn(Map.of("status", AfterSale.STATUS_APPLIED));
+
+        Map<String, Object> result = service.applyAfterSale("TR-1", "不想要了");
+
+        assertEquals(AfterSale.STATUS_APPLIED, result.get("status"));
+        verify(afterSaleService, times(1)).apply("TR-1", "不想要了");
+    }
+
+    private void switchToMerchant(Long merchantId) {
+        UserContext.set(new UserContext.LoginUser(merchantId, "MERCHANT", "127.0.0.1"));
+    }
+
+    private UserAddress address() {
+        UserAddress address = new UserAddress();
+        address.setId(7L);
+        address.setUserId(USER_ID);
+        address.setReceiverName("张三");
+        address.setReceiverPhone("13800001111");
+        address.setProvince("浙江省");
+        address.setCity("杭州市");
+        address.setDistrict("西湖区");
+        address.setDetail("文一西路 1 号");
+        return address;
+    }
+
+    private CartLineView line(Long skuId, int quantity, int price, int selected) {
+        CartLineView view = new CartLineView();
+        view.setSkuId(skuId);
+        view.setQuantity(quantity);
+        view.setSelected(selected);
+        view.setPrice(price);
+        view.setStock(100);
+        view.setSkuCode(skuId.equals(SKU_A) ? "SKU-A" : "SKU-B");
+        view.setSpecDesc(skuId.equals(SKU_A) ? "红/L" : "蓝/M");
+        view.setSkuStatus(ProductSku.STATUS_ON);
+        view.setProductId(5L);
+        view.setMerchantId(MERCHANT_ID);
+        view.setProductTitle("测试商品");
+        view.setProductStatus(1);
+        return view;
+    }
+
+    private TradeOrder order(Long skuId, String status) {
+        TradeOrder order = new TradeOrder();
+        order.setId(1L);
+        order.setOrderNo("TR-1");
+        order.setUserId(USER_ID);
+        order.setMerchantId(MERCHANT_ID);
+        order.setTotalAmount(3998);
+        order.setPayAmount(3998);
+        order.setStatus(status);
+        order.setCreateTime(LocalDateTime.now());
+        return order;
+    }
+
+    private TradeOrderItem item(Long skuId, int quantity, int price) {
+        TradeOrderItem item = new TradeOrderItem();
+        item.setId(1L);
+        item.setOrderNo("TR-1");
+        item.setSkuId(skuId);
+        item.setProductId(5L);
+        item.setSkuCode("SKU-A");
+        item.setSpecDesc("红/L");
+        item.setPrice(price);
+        item.setQuantity(quantity);
+        item.setItemAmount(price * quantity);
+        return item;
+    }
+
+    @SuppressWarnings("unchecked")
+    private ArgumentCaptor<Wrapper<CartItem>> wrapperCaptor() {
+        return ArgumentCaptor.forClass(Wrapper.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    private ArgumentCaptor<Wrapper<TradeOrder>> orderCaptor() {
+        return ArgumentCaptor.forClass(Wrapper.class);
+    }
+
+    private String sqlOf(Wrapper<?> wrapper) {
+        return ((AbstractWrapper<?, ?, ?>) wrapper).getSqlSegment();
+    }
+
+    private Map<String, Object> paramsOf(Wrapper<?> wrapper) {
+        return ((AbstractWrapper<?, ?, ?>) wrapper).getParamNameValuePairs();
+    }
+}
