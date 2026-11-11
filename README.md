@@ -112,10 +112,14 @@ trademall/
 - `POST /{orderNo}/ship` 发货（仅已支付未发货）
 - 与退款审批拆成两个 Controller，履约写入和资金审批可以各自限流
 
-`/api/agent`（外部 Agent 服务调用，需 `X-Agent-Token`）
+`/api/agent`（外部 Agent 服务调用，需 `X-Agent-Token`；**全部只读、全部 GET**，供下游 Python AI 服务建索引与查单）
 - `GET /health` 探活
-- `GET /activities` 活动查询
-- `GET /orders` 订单查询
+- `GET /activities?keyword=&limit=` 秒杀活动查询
+- `GET /orders?userId=&orderNo=` 秒杀订单查询
+- `GET /products?keyword=&limit=&offset=` 商品目录（分页；只返回在售 `status=1`，按 `id ASC` 稳定排序；每行带 `skuCount` 与 `minPrice`）
+- `GET /products/{productId}` 商品详情 + 在售 SKU 列表（SKU 按 `price ASC, id ASC`）
+- `GET /trade-orders?userId=&orderNo=` 普通订单查询（含 `items` 明细；**不含收货人姓名 / 手机号 / 省市区 / 详细地址**）
+- `GET /after-sales?userId=&orderNo=&status=` 退款单查询（`status` 只接受 `APPLIED`/`APPROVED`/`REJECTED`/`REFUNDED`）
 
 `/api/bench`（压测辅助，仅用于本地验证）
 - `POST /reset/{activityId}` 重置活动库存与缓存
@@ -143,6 +147,11 @@ trademall/
 - 退款审批的归属按订单判定：`after_sale.merchant_id` 只是申请时抄下的快照，商家能不能批，取决于订单自己的 `merchant_id`。如果按退款单上的快照判权，快照一旦写错或被改，A 店就能批掉 B 店的钱。
 - 退款回补库存只在订单还是 `PAID`（未发货）时做：货已经发出去了，库存早就变成了在途或已签收的实物，把它加回可售库存会让同一件货卖两次；`SHIPPED`/`COMPLETED` 的退款只退钱不动库存。
 - 表结构：`sys_user`、`product`、`flash_activity`、`seckill_order`、`mq_consume_log`、`cache_sync_task`、`product_sku`、`cart_item`、`user_address`、`trade_order`、`trade_order_item`、`after_sale`。
+- 对外只读契约（`/api/agent/**`）按「调用方是外部服务」设计，不是给浏览器用的：它只暴露查询，不暴露任何写接口，也不复用内部 Service —— `AgentCatalogQueryService` 只注入 5 个 Mapper 并只调 `selectList`/`selectOne`。冒这个约束的原因是越权写在这个边界上最难被发现：外部服务拿到的 token 一旦泄露，写能力会被放大成资金风险，而只读边界泄露最多是数据可见性问题。
+- 商品目录的 `ORDER BY id ASC` 不是审美选择：下游按 `offset` 增量拉全量建索引，`LIMIT/OFFSET` 本身没有快照语义，只要排序里出现非唯一列（或默认的无序返回），翻页途中插入或删除一条数据就会让相邻两页整体漂移，结果是漏商品或重复商品。按主键升序是最便宜的唯一排序，能保证「上一次拉到的最大 id」是一个可续传的水位线。
+- 商品的 `skuCount` / `minPrice` 用「先分页取本页 id，再 `IN` 批量取 SKU、内存聚合」：逐商品回查在 `limit=100` 时是 101 次往返，且延迟随下游页大小线性放大；批量只有 2 次，且与页大小无关。没有在售 SKU 时 `minPrice` 输出 `null` 而不是 0，是因为 0 会被下游当成「免费」，`null` 才表示「无价可展示」。
+- 只读订单 VO 里没有收货人姓名 / 手机号 / 省市区 / 详细地址这五个字段，这不是「暂时没加」而是刻意的：AI 客服回答「我的订单到哪了」只需要订单号、状态、金额与商品明细，地址对这条链路零价值，却是泄露后无法撤回的隐私。脱敏放在 VO 边界上（而不是在 Controller 里删字段或靠 `@JsonIgnore`），因为 VO 就是序列化契约本身——字段不存在，将来任何人都没法顺手把它加回响应里。
+- 退款单的 `status` 走白名单而不是原样透传：`after_sale.status` 是枚举字符串，透传等于把「未知值返回空列表」伪装成「没有退款」，下游无法区分参数写错和真的没退款；白名单让非法值当场变成业务错误。
 
 监控与告警：Actuator + Micrometer + 阈值告警引擎（见 monitor 包）。
 

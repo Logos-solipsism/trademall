@@ -12,6 +12,10 @@ import com.trademall.modules.order.entity.SeckillOrder;
 import com.trademall.modules.order.mapper.SeckillOrderMapper;
 import com.trademall.modules.product.entity.Product;
 import com.trademall.modules.product.mapper.ProductMapper;
+import com.trademall.modules.sku.mapper.ProductSkuMapper;
+import com.trademall.modules.trade.mapper.AfterSaleMapper;
+import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
+import com.trademall.modules.trade.mapper.TradeOrderMapper;
 import org.apache.rocketmq.spring.autoconfigure.RocketMQAutoConfiguration;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -80,6 +84,17 @@ class AgentHttpContractTest {
     SeckillOrderMapper orderMapper;
     @MockBean
     ProductMapper productMapper;
+    // /api/agent/products|trade-orders|after-sales 的只读查询依赖这四个 Mapper。
+    // 这里只给空 Mock：本类证明的是"真实 Tomcat 上路径与状态码对不对"，
+    // 数据组装由 AgentCatalogQueryServiceTest 逐条钉住，两边不重叠。
+    @MockBean
+    ProductSkuMapper productSkuMapper;
+    @MockBean
+    TradeOrderMapper tradeOrderMapper;
+    @MockBean
+    TradeOrderItemMapper tradeOrderItemMapper;
+    @MockBean
+    AfterSaleMapper afterSaleMapper;
 
     private final HttpClient client = HttpClient.newHttpClient();
 
@@ -184,5 +199,66 @@ class AgentHttpContractTest {
         // 既有 GlobalExceptionHandler 对 BizException 统一回 HTTP 200 + 业务码，这里沿用不另起炉灶
         assertEquals(200, response.statusCode());
         assertTrue(response.body().contains("\"code\":400"));
+    }
+
+    // ------------------------------------------------------------------
+    // 商品目录 / 普通订单 / 退款单：AgentCatalogController 上的四条路径。
+    // 上面七条一条都没碰过这四个 URL —— 把 "/products" 写成 "/product"、
+    // 或把 @RequestMapping 前缀写错，280 个测试照样全绿，而下游 Python 服务直接 404。
+    // 这五条的唯一职责就是让"路径真的挂在服务器上"变成可执行断言。
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("GET /api/agent/products：商品目录挂在 /api/agent 下，200 + code=0（空目录 data 为 []）")
+    void productsThroughRealHttp() throws Exception {
+        // 显式声明空目录，不依赖 Mockito 对 List 返回值的默认空列表
+        when(productMapper.selectList(any())).thenReturn(List.of());
+        HttpResponse<String> response = call("/api/agent/products?limit=5&offset=0", TOKEN);
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().startsWith("{\"code\":0,"));
+        assertTrue(response.body().contains("\"data\":[]"));
+    }
+
+    @Test
+    @DisplayName("GET /api/agent/products/{productId}：路径变量真的绑上了，查不到时回 code=400 而非 404")
+    void productDetailMissingProductThroughRealHttp() throws Exception {
+        // 显式写出来：selectOne 返回 null 才会走到 BizException("商品不存在")，不依赖默认值
+        when(productMapper.selectOne(any())).thenReturn(null);
+        HttpResponse<String> response = call("/api/agent/products/999999", TOKEN);
+
+        // 状态码仍是 HTTP 200：GlobalExceptionHandler 把 BizException 包成 R.fail，只改 body 里的业务码
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"code\":400"));
+    }
+
+    @Test
+    @DisplayName("GET /api/agent/trade-orders：普通订单路径存在，userId 与 orderNo 全缺时回 code=400")
+    void tradeOrdersWithoutFilterThroughRealHttp() throws Exception {
+        HttpResponse<String> response = call("/api/agent/trade-orders", TOKEN);
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"code\":400"));
+    }
+
+    @Test
+    @DisplayName("GET /api/agent/after-sales：退款单路径存在，非白名单 status 被当场拒绝（code=400）")
+    void afterSalesWithNonWhitelistedStatusThroughRealHttp() throws Exception {
+        // PAID 是订单状态，不是退款状态 —— 白名单要挡住的正是这类拼写错误
+        HttpResponse<String> response = call("/api/agent/after-sales?status=PAID", TOKEN);
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"code\":400"));
+    }
+
+    @Test
+    @DisplayName("GET /api/agent/after-sales?userId=：合法查询不被拦，200 + code=0（无数据时 data 为 []）")
+    void afterSalesByUserIdThroughRealHttp() throws Exception {
+        when(afterSaleMapper.selectList(any())).thenReturn(List.of());
+        HttpResponse<String> response = call("/api/agent/after-sales?userId=9003", TOKEN);
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().startsWith("{\"code\":0,"));
+        assertTrue(response.body().contains("\"data\":[]"));
     }
 }

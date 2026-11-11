@@ -41,7 +41,8 @@ public class AgentQueryService {
 
     /** 默认与上限：给外部服务留个口子，但不允许它把整张表拉走 */
     private static final int DEFAULT_LIMIT = 20;
-    private static final int MAX_LIMIT = 100;
+    /** 包内可见：{@link AgentCatalogQueryService} 必须与本类共用同一个上限，否则两套接口会各说各话 */
+    static final int MAX_LIMIT = 100;
 
     private final ActivityService activityService;
     private final FlashActivityMapper activityMapper;
