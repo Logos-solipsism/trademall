@@ -59,6 +59,12 @@ trademall:
   # 不给默认值：未配置令牌时这组接口整体 401，而不是对外开放（fail-closed）。
   agent:
     service-token: ${AGENT_SERVICE_TOKEN:}
+  # Java -> Python Agent 的转发地址与内部票据密钥；internal-secret 留空时拒绝签发票据（fail-closed）。
+  ai:
+    base-url: ${AI_SERVICE_BASE_URL:http://127.0.0.1:8010}
+    internal-secret: ${AGENT_INTERNAL_SECRET:}
+    connect-timeout-millis: 2000
+    read-timeout-millis: 45000
   jwt:
     # 无内置默认值：必须由环境变量 JWT_SECRET 提供至少 32 字节的随机串，未配置或过短会在启动期直接失败（见 JwtUtil#validateSecret）
     secret: ${JWT_SECRET:}

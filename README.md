@@ -121,6 +121,9 @@ trademall/
 - `GET /trade-orders?userId=&orderNo=` 普通订单查询（含 `items` 明细；**不含收货人姓名 / 手机号 / 省市区 / 详细地址**）
 - `GET /after-sales?userId=&orderNo=&status=` 退款单查询（`status` 只接受 `APPLIED`/`APPROVED`/`REJECTED`/`REFUNDED`）
 
+`/api/ai`（浏览器侧 AI 对话，转发给 Python Agent 服务）
+- `POST /chat` 提问，body `{"message":"...","sessionId":null}`；返回 `R<String>`，`data` 就是回答正文；单用户 60 秒 10 次限流，下游不可用时返回降级文案而不是报错
+
 `/api/bench`（压测辅助，仅用于本地验证）
 - `POST /reset/{activityId}` 重置活动库存与缓存
 - `POST /seckill-async/{activityId}`、`POST /seckill-sync/{activityId}` 同步 / 异步秒杀
@@ -134,6 +137,7 @@ trademall/
 - 订单超时：MQ 延时消息 + `OrderTimeoutFallbackScanner` 定时兜底扫描（依赖 `@EnableScheduling`）。
 - 缓存：活动逻辑过期 + 空值缓存 + 延迟双删（`cache` 模块与 `cache_sync_task` 表）。
 - 限流与黑名单：滑动窗口 Lua 脚本，超阈值临时封禁 IP。
+- AI 对话由独立 Python 服务提供，Java 只做鉴权、限流、内部票据签发与降级（`/api/ai/chat` -> `X-Internal-Ticket` -> tradepilot `/chat` -> 大模型）；Java 侧不引任何大模型 SDK。
 - MQ 消费指标（topic/group/result 三维）+ 四个死信监听器把消息标记 DEAD 并可人工重放。
 - 商品拆成 SPU（`product`）+ SKU（`product_sku`）：抢购仍按 SPU 维度挂活动（`flash_activity.product_id`），普通销售才分规格。SKU 扣减走条件 UPDATE（`WHERE stock >= #{quantity}`），库存不会扣成负数；并发扣减语义靠数据库保证，未在单测中覆盖。
 - 购物车同一 SKU 再次加购是累加而非新增行（`uk_user_sku` 唯一索引兜底），单 SKU 上限 99，超出直接报错而不是静默截断；加购不预占库存，只校验并提示。
