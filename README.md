@@ -45,7 +45,7 @@ trademall/
 │       ├── TradeMallApplication.java
 │       ├── common/         # 统一返回体、异常、缓存、限流、黑名单、MQ、链路追踪
 │       ├── config/         # Web / MyBatis-Plus / Redis / Knife4j 等配置
-│       ├── modules/        # 业务模块：activity agent auth bench cache merchant mq order product seckill
+│       ├── modules/        # 业务模块：activity address agent ai auth bench cache cart merchant mq order product seckill sku trade
 │       └── monitor/        # 监控指标与阈值告警（alert / config / metrics）
 ├── web/                    # Vue 3 前端（Vite，开发端口 5274）
 ├── bench/                  # 并发压测入口（Bench.java）
@@ -132,6 +132,21 @@ trademall/
 - `GET /stats/{activityId}` 库存与订单统计
 - `GET /cache-load-count`、`POST /cache-load-count/reset` 缓存回源计数
 - `GET /blacklist-stats`、`POST /blacklist/reset` 黑名单状态
+
+### 页面（Vue 3，hash 路由）
+
+| 路由 | 页面 | 说明 |
+| --- | --- | --- |
+| `/activities`、`/activity/:id` | 抢购专区 | 活动列表与详情，倒计时 + 抢购 |
+| `/products`、`/product/:id` | 商品 | 普通商品列表与详情（选规格、加购） |
+| `/cart`、`/checkout` | 购物车、结算 | 勾选结算，结算页选收货地址后下单 |
+| `/orders` | 我的订单 | 秒杀订单与普通订单两个页签，普通订单含支付 / 取消 / 确认收货 / 申请退款 |
+| `/addresses` | 收货地址 | 增删改与设默认 |
+| `/ai/search` | AI 搜索 | 一句话检索商品；**空结果与服务故障分开渲染**（后端故障回 503，不会伪装成"没找到"） |
+| `/ai/chat` | AI 导购 | 多轮对话，sessionId 由前端生成并自持；工具失败降级成一句可读回复，真异常（429 / 断网）才显式报错 |
+| `/merchant` | 商家后台 | 商品、规格、活动、活动订单、履约发货、退款审批 |
+
+未登录访问非 `public` 路由会跳 `/login`；`/merchant` 仅 `MERCHANT` 角色可进。
 
 ### 机制
 - 秒杀库存走 Redis Lua 原子脚本，异步下单由 RocketMQ 消费者落库；下单失败回滚库存（`rollback_stock.lua`）。
