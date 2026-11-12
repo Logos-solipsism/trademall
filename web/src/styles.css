@@ -1476,3 +1476,159 @@ table.data-table tr:last-child td {
   flex: none;
   text-align: right;
 }
+/* ============================================================
+   P6-2 · AI 搜索页（as-）与 AI 导购对话页（ac-）
+   仅追加，不改动上方任何既有规则
+   ============================================================ */
+
+/* ---------------- AI 搜索 ---------------- */
+.as-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.as-search-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.as-hint {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.as-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line-soft);
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.as-row:last-child {
+  border-bottom: none;
+}
+
+.as-row:hover {
+  background: var(--line-soft);
+}
+
+.as-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.as-row-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.as-row-meta {
+  margin-top: 4px;
+}
+
+.as-row-side {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* ---------------- AI 导购对话 ---------------- */
+.ac-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ac-list {
+  height: 460px;
+  overflow-y: auto;
+  padding: 18px 20px;
+}
+
+.ac-line {
+  display: flex;
+  margin-bottom: 14px;
+}
+
+.ac-line:last-child {
+  margin-bottom: 0;
+}
+
+.ac-line-user {
+  justify-content: flex-end;
+}
+
+.ac-line-bot {
+  justify-content: flex-start;
+}
+
+.ac-bubble {
+  max-width: 74%;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  font-size: 14px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ac-bubble-user {
+  background: var(--brand);
+  color: #fff;
+  border-bottom-right-radius: 3px;
+}
+
+.ac-bubble-bot {
+  background: var(--line-soft);
+  color: var(--text);
+  border-bottom-left-radius: 3px;
+}
+
+.ac-time {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  opacity: 0.6;
+  text-align: right;
+}
+
+.ac-typing {
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+.ac-foot {
+  border-top: 1px solid var(--line-soft);
+  padding: 14px 20px 16px;
+}
+
+.ac-error {
+  margin-bottom: 10px;
+}
+
+.ac-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.ac-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ac-send {
+  flex: none;
+  height: 38px;
+}
+

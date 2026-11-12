@@ -14,6 +14,8 @@ const routes = [
   { path: '/cart', name: 'cart', component: () => import('./views/Cart.vue') },
   { path: '/checkout', name: 'checkout', component: () => import('./views/Checkout.vue') },
   { path: '/addresses', name: 'addresses', component: () => import('./views/Addresses.vue') },
+  { path: '/ai/search', name: 'aiSearch', component: () => import('./views/AiSearch.vue') },
+  { path: '/ai/chat', name: 'aiChat', component: () => import('./views/AiChat.vue') },
   { path: '/:pathMatch(.*)*', redirect: '/activities' }
 ]
 

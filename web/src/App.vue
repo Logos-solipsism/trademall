@@ -63,6 +63,8 @@ function logout() {
           </router-link>
           <router-link to="/orders">我的订单</router-link>
           <router-link to="/addresses">收货地址</router-link>
+          <router-link to="/ai/search">AI 搜索</router-link>
+          <router-link to="/ai/chat">AI 导购</router-link>
           <router-link v-if="isMerchant" to="/merchant">商家后台</router-link>
         </nav>
 
