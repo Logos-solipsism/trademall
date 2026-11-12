@@ -149,3 +149,40 @@ export async function request(path, options = {}) {
   }
   return payload.data
 }
+
+/* ---------------- 购物车角标（P6-1a） ---------------- */
+
+/** 已勾选件数 / 总件数：导航角标优先显示前者 */
+export const cartSelectedCount = ref(0)
+export const cartTotalCount = ref(0)
+
+/**
+ * 刷新导航角标。
+ * 异常在这里被吞掉是有意的：角标只是导航装饰，取不到就清零；
+ * 请求失败的真实提示由各页面自己 catch 后按后端原文展示，不在顶栏重复弹一次。
+ */
+export async function refreshCartCount() {
+  if (!getToken()) {
+    cartSelectedCount.value = 0
+    cartTotalCount.value = 0
+    return
+  }
+  try {
+    const lines = await request('/cart')
+    const rows = lines || []
+    let selected = 0
+    let total = 0
+    rows.forEach(function (line) {
+      const quantity = Number(line.quantity) || 0
+      total += quantity
+      if (line.selected === 1) {
+        selected += quantity
+      }
+    })
+    cartSelectedCount.value = selected
+    cartTotalCount.value = total
+  } catch (e) {
+    cartSelectedCount.value = 0
+    cartTotalCount.value = 0
+  }
+}

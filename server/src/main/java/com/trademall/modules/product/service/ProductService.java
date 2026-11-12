@@ -37,6 +37,20 @@ public class ProductService {
                 .stream().map(this::toVO).toList();
     }
 
+    /**
+     * 买家侧：单个商品详情。
+     *
+     * <p>下架商品与不存在的商品返回同一句提示：详情页对未登录也应有意义，
+     * 区分「不存在」和「已下架」只会把商品库的存在性暴露给任何调用方。
+     */
+    public Map<String, Object> detail(Long id) {
+        Product product = id == null ? null : productMapper.selectById(id);
+        if (product == null || !Integer.valueOf(1).equals(product.getStatus())) {
+            throw new BizException("商品不存在");
+        }
+        return toVO(product);
+    }
+
     public Long create(String title, String description, Integer originPrice, String coverColor) {
         Long merchantId = requireUserId();
         Product product = new Product();

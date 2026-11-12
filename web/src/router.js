@@ -9,6 +9,9 @@ const routes = [
   { path: '/activity/:id', name: 'activityDetail', component: () => import('./views/ActivityDetail.vue') },
   { path: '/orders', name: 'orders', component: () => import('./views/MyOrders.vue') },
   { path: '/merchant', name: 'merchant', component: () => import('./views/Merchant.vue') },
+  { path: '/products', name: 'products', component: () => import('./views/ProductList.vue') },
+  { path: '/product/:id', name: 'productDetail', component: () => import('./views/ProductDetail.vue') },
+  { path: '/cart', name: 'cart', component: () => import('./views/Cart.vue') },
   { path: '/:pathMatch(.*)*', redirect: '/activities' }
 ]
 

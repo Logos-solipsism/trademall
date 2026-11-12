@@ -177,3 +177,25 @@ export function stockPercent(remaining, total) {
   }
   return Math.min(100, Math.round((r / t) * 100))
 }
+/**
+ * 把用户输入的数量夹紧到 [1, max] 的整数区间。
+ * 越界不静默改值：调用方拿 clamped 标志提示用户，改没改必须让人看得见。
+ * max 取 0 时（无库存）返回 1，此时按钮本来就该是禁用的。
+ */
+export function clampQuantity(value, max) {
+  const upper = Math.min(Number(max) || 0, 99)
+  const n = Math.trunc(Number(value))
+  if (!isFinite(n)) {
+    return { value: 1, clamped: true }
+  }
+  if (upper < 1) {
+    return { value: Math.max(n, 1), clamped: false }
+  }
+  if (n < 1) {
+    return { value: 1, clamped: true }
+  }
+  if (n > upper) {
+    return { value: upper, clamped: true }
+  }
+  return { value: n, clamped: false }
+}
