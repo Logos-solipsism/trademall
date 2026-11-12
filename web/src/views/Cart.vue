@@ -172,6 +172,14 @@ function goProduct(line) {
     router.push('/product/' + line.productId)
   }
 }
+
+/** 结算页自己会再读一次勾选行：这里只负责跳转，不把本地快照递过去，避免两处金额口径 */
+function goCheckout() {
+  if (selectedLines.value.length === 0) {
+    return
+  }
+  router.push('/checkout')
+}
 </script>
 
 <template>
@@ -304,9 +312,10 @@ function goProduct(line) {
           <button
             class="btn btn-primary btn-lg"
             type="button"
-            :disabled="true"
-            title="结算页在下一步接入"
-          >去结算（下一步接入）</button>
+            :disabled="selectedLines.length === 0 || loading"
+            :title="selectedLines.length === 0 ? '请先勾选要结算的商品' : ''"
+            @click="goCheckout"
+          >{{ selectedLines.length === 0 ? '去结算（请先勾选）' : '去结算' }}</button>
         </div>
       </div>
     </div>

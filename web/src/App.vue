@@ -62,6 +62,7 @@ function logout() {
             购物车<span v-if="cartBadge > 0" class="ct-nav-badge">{{ cartBadge }}</span>
           </router-link>
           <router-link to="/orders">我的订单</router-link>
+          <router-link to="/addresses">收货地址</router-link>
           <router-link v-if="isMerchant" to="/merchant">商家后台</router-link>
         </nav>
 

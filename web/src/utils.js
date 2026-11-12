@@ -199,3 +199,38 @@ export function clampQuantity(value, max) {
   }
   return { value: n, clamped: false }
 }
+
+/* ---------------- 普通订单状态（P6-1b） ---------------- */
+
+/**
+ * 普通订单的状态集和抢购订单不同（多 SHIPPED / COMPLETED / REFUNDED），
+ * 所以单开一张表，不去动 ORDER_STATUS_TEXT —— 抢购订单的文案一个字都不改。
+ */
+export const TRADE_STATUS_TEXT = {
+  PENDING_PAY: '待支付',
+  PAID: '待发货',
+  SHIPPED: '已发货',
+  COMPLETED: '已完成',
+  CANCELLED: '已取消',
+  TIMEOUT: '已超时关闭',
+  REFUNDED: '已退款'
+}
+
+/** 普通订单状态对应的徽章样式 */
+export const TRADE_STATUS_BADGE = {
+  PENDING_PAY: 'badge-orange',
+  PAID: 'badge-blue',
+  SHIPPED: 'badge-blue',
+  COMPLETED: 'badge-green',
+  CANCELLED: 'badge-gray',
+  TIMEOUT: 'badge-gray',
+  REFUNDED: 'badge-red'
+}
+
+export function tradeStatusText(s) {
+  return TRADE_STATUS_TEXT[s] || s || '-'
+}
+
+export function tradeStatusBadge(s) {
+  return TRADE_STATUS_BADGE[s] || 'badge-gray'
+}

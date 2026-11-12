@@ -1226,3 +1226,253 @@ table.data-table tr:last-child td {
   text-align: center;
   font-weight: 600;
 }
+
+/* ================= P6-1b · 结算页 / 地址 / 普通订单 ================= */
+
+/* ---------------- 结算页（co-） ---------------- */
+.co-grid {
+  display: grid;
+  grid-template-columns: 1fr 340px;
+  gap: 20px;
+  align-items: start;
+}
+
+.co-addr {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line-soft);
+  cursor: pointer;
+}
+
+.co-addr:last-child {
+  border-bottom: none;
+}
+
+.co-addr-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.co-addr-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.co-addr-sub {
+  font-size: 13px;
+  color: var(--text-2);
+  margin-top: 2px;
+}
+
+.co-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.co-line:last-child {
+  border-bottom: none;
+}
+
+.co-cover {
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  flex: none;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  letter-spacing: 0;
+  text-align: center;
+}
+
+.co-line-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.co-line-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-sum {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--text-2);
+  padding: 6px 0;
+}
+
+.co-sum-total {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 12px;
+  font-size: 14px;
+  color: var(--text);
+}
+
+/* ---------------- 地址管理（ad-） ---------------- */
+.ad-grid {
+  display: grid;
+  grid-template-columns: 1fr 380px;
+  gap: 20px;
+  align-items: start;
+}
+
+.ad-item {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--line-soft);
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.ad-item:last-child {
+  border-bottom: none;
+}
+
+.ad-item-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.ad-item-title {
+  font-weight: 600;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ad-item-line {
+  font-size: 13px;
+  color: var(--text-2);
+  margin-top: 4px;
+}
+
+.ad-item-side {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+/* ---------------- 普通订单（to-） ---------------- */
+.to-item {
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.to-item:last-child {
+  border-bottom: none;
+}
+
+.to-row {
+  display: flex;
+  gap: 16px;
+  padding: 16px 20px;
+}
+
+.to-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.to-title {
+  font-size: 15px;
+  font-weight: 700;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.to-meta {
+  font-size: 12px;
+  color: var(--text-3);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 6px;
+}
+
+.to-side {
+  flex: none;
+  width: 190px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: right;
+}
+
+.to-acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.to-detail {
+  background: #fbfcfe;
+  border-top: 1px solid var(--line-soft);
+  padding: 12px 20px 16px;
+}
+
+.to-block + .to-block {
+  margin-top: 12px;
+}
+
+.to-block-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: 6px;
+}
+
+.to-info {
+  font-size: 13px;
+  color: var(--text-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+}
+
+.to-item-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--line-soft);
+  font-size: 13px;
+}
+
+.to-item-line:last-child {
+  border-bottom: none;
+}
+
+.to-item-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.to-reason {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.co-line-side {
+  flex: none;
+  text-align: right;
+}
