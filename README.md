@@ -123,6 +123,7 @@ trademall/
 
 `/api/ai`（浏览器侧 AI 对话，转发给 Python Agent 服务）
 - `POST /chat` 提问，body `{"message":"...","sessionId":null}`；返回 `R<String>`，`data` 就是回答正文；单用户 60 秒 10 次限流，下游不可用时返回降级文案而不是报错
+- `POST /search` 商品搜索，body `{"query":"...","topK":10}`（`topK` 可空，缺省 10，范围 1..50）；返回 `R<List<Hit>>`，`data` 是命中列表（`id` / `title` / `minPrice` / `skuCount` / `score`），前端直接渲染；单用户 60 秒 30 次限流，下游故障回 `R.fail(503, "搜索服务暂时不可用，请稍后再试。")`——**不回空列表**（空列表的意思是"没有匹配"，不是"坏了"）
 
 `/api/bench`（压测辅助，仅用于本地验证）
 - `POST /reset/{activityId}` 重置活动库存与缓存
@@ -138,6 +139,7 @@ trademall/
 - 缓存：活动逻辑过期 + 空值缓存 + 延迟双删（`cache` 模块与 `cache_sync_task` 表）。
 - 限流与黑名单：滑动窗口 Lua 脚本，超阈值临时封禁 IP。
 - AI 对话由独立 Python 服务提供，Java 只做鉴权、限流、内部票据签发与降级（`/api/ai/chat` -> `X-Internal-Ticket` -> tradepilot `/chat` -> 大模型）；Java 侧不引任何大模型 SDK。
+- 商品搜索同一条链路（`/api/ai/search` -> `X-Internal-Ticket` -> tradepilot `/search` -> 商品目录 + 内存打分），但不经过大模型，所以读超时单独收短到 5s（`trademall.ai.search-read-timeout-millis`）：45s 是给推理留的，搜索卡 45s 只会白占 Tomcat 线程。失败一律 `R.fail(503)`，不用空列表冒充"没有匹配"。
 - MQ 消费指标（topic/group/result 三维）+ 四个死信监听器把消息标记 DEAD 并可人工重放。
 - 商品拆成 SPU（`product`）+ SKU（`product_sku`）：抢购仍按 SPU 维度挂活动（`flash_activity.product_id`），普通销售才分规格。SKU 扣减走条件 UPDATE（`WHERE stock >= #{quantity}`），库存不会扣成负数；并发扣减语义靠数据库保证，未在单测中覆盖。
 - 购物车同一 SKU 再次加购是累加而非新增行（`uk_user_sku` 唯一索引兜底），单 SKU 上限 99，超出直接报错而不是静默截断；加购不预占库存，只校验并提示。

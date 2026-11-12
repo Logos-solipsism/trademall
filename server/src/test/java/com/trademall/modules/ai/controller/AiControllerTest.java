@@ -5,6 +5,9 @@ import com.trademall.common.exception.GlobalExceptionHandler;
 import com.trademall.modules.ai.client.AgentChatClient;
 import com.trademall.modules.ai.client.AgentChatCommand;
 import com.trademall.modules.ai.client.AgentChatResponse;
+import com.trademall.modules.ai.client.AgentSearchClient;
+import com.trademall.modules.ai.client.AgentSearchCommand;
+import com.trademall.modules.ai.client.AgentSearchResponse;
 import com.trademall.monitor.metrics.AiMetrics;
 import io.micrometer.core.instrument.Timer;
 import org.junit.jupiter.api.AfterEach;
@@ -41,12 +44,14 @@ class AiControllerTest {
 
     private final AgentChatClient client = mock(AgentChatClient.class);
 
+    private final AgentSearchClient searchClient = mock(AgentSearchClient.class);
+
     private final AiMetrics aiMetrics = mock(AiMetrics.class);
 
     private final Timer.Sample sample = mock(Timer.Sample.class);
 
     private final MockMvc mockMvc = MockMvcBuilders
-            .standaloneSetup(new AiController(client, aiMetrics))
+            .standaloneSetup(new AiController(client, searchClient, aiMetrics))
             .setControllerAdvice(new GlobalExceptionHandler())
             .build();
 
@@ -192,5 +197,146 @@ class AiControllerTest {
                 .andExpect(jsonPath("$.code").value(500));
 
         verify(client, never()).chat(any());
+    }
+// ---- /search ----
+
+    private static AgentSearchResponse searchResponse(List<AgentSearchResponse.Hit> hits) {
+        return new AgentSearchResponse("跑步鞋", hits, 150);
+    }
+
+    private static AgentSearchResponse.Hit hit(long id, String title, int minPrice, int skuCount, double score) {
+        return new AgentSearchResponse.Hit(id, title, minPrice, skuCount, score);
+    }
+
+    @Test
+    @DisplayName("POST /api/ai/search -> R<List<Hit>>，data 就是命中列表，前端可直接渲染")
+    void searchReturnsHits() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(searchClient.search(any())).thenReturn(searchResponse(List.of(hit(3L, "跑步鞋", 12900, 2, 3.276))));
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\",\"topK\":10}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].id").value(3))
+                .andExpect(jsonPath("$.data[0].title").value("跑步鞋"))
+                .andExpect(jsonPath("$.data[0].minPrice").value(12900))
+                .andExpect(jsonPath("$.data[0].skuCount").value(2))
+                .andExpect(jsonPath("$.data[0].score").value(3.276));
+
+        verify(aiMetrics).recordSuccess(sample);
+        verify(aiMetrics, never()).recordFailure(any());
+    }
+
+    @Test
+    @DisplayName("topK 为 null -> 传 10；userId 来自 UserContext，traceId 透传")
+    void searchDefaultsTopKAndForwardsUserId() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(searchClient.search(any())).thenReturn(searchResponse(List.of(hit(3L, "跑步鞋", 12900, 2, 3.276))));
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\"}"))
+                .andExpect(status().isOk());
+
+        ArgumentCaptor<AgentSearchCommand> captor = ArgumentCaptor.forClass(AgentSearchCommand.class);
+        verify(searchClient).search(captor.capture());
+        assertEquals(USER_ID, captor.getValue().userId(), "userId 只能来自 JWT 上下文，不能来自请求体");
+        assertEquals("跑步鞋", captor.getValue().query());
+        assertEquals(10, captor.getValue().topK(), "topK 为 null 时要补默认 10，不能把 null 递给下游");
+    }
+
+    @Test
+    @DisplayName("Python 返回 502 -> R.fail(503)，绝不是空列表（空列表等于说'没有匹配'）")
+    void searchUpstream502ReturnsFailNotEmptyList() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(searchClient.search(any())).thenThrow(new IllegalStateException(
+                "Agent 服务返回 HTTP 502, code=502, message=商品目录上游超时(10.0s): ReadTimeout"));
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\",\"topK\":10}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(503))
+                .andExpect(jsonPath("$.message").value(AiController.SEARCH_FALLBACK_MESSAGE))
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        verify(aiMetrics).recordFailure(sample);
+        verify(aiMetrics, never()).recordSuccess(any());
+    }
+
+    @Test
+    @DisplayName("下游 data 为 null（hits 为 null）-> R.fail(503)，不伪造空列表")
+    void searchNullHitsReturnsFail() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(searchClient.search(any())).thenReturn(new AgentSearchResponse(null, null, null));
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\"}"))
+                .andExpect(jsonPath("$.code").value(503))
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        verify(aiMetrics).recordFailure(sample);
+    }
+
+    @Test
+    @DisplayName("client 返回 null -> 同样 R.fail(503)，不抛 NPE 也不回空列表")
+    void searchNullResponseReturnsFail() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(searchClient.search(any())).thenReturn(null);
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\"}"))
+                .andExpect(jsonPath("$.code").value(503));
+
+        verify(aiMetrics).recordFailure(sample);
+    }
+
+    @Test
+    @DisplayName("真正的空命中列表 -> code=0 + 空数组，这是业务结论不是故障")
+    void searchEmptyHitsIsSuccess() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(searchClient.search(any())).thenReturn(searchResponse(List.of()));
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"不存在的商品\"}"))
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.length()").value(0));
+
+        verify(aiMetrics).recordSuccess(sample);
+    }
+
+    @Test
+    @DisplayName("query 为空 -> 校验拦下，不会打到下游")
+    void searchBlankQueryRejectedByValidation() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"\"}"))
+                .andExpect(jsonPath("$.code").value(500));
+
+        verify(searchClient, never()).search(any());
+    }
+
+    @Test
+    @DisplayName("topK 越界（0 或 51）-> 校验拦下，不会打到下游")
+    void searchTopKOutOfRangeRejectedByValidation() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\",\"topK\":0}"))
+                .andExpect(jsonPath("$.code").value(500));
+        mockMvc.perform(post("/api/ai/search").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"跑步鞋\",\"topK\":51}"))
+                .andExpect(jsonPath("$.code").value(500));
+
+        verify(searchClient, never()).search(any());
     }
 }
