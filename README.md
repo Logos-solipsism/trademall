@@ -1,6 +1,18 @@
-# trademall
+# trademall —— 全链路电商交易平台
+
+![CI](https://github.com/Logos-solipsism/trademall/actions/workflows/ci.yml/badge.svg) ![Java](https://img.shields.io/badge/Java-17-007396) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.5-6DB33F) ![Vue](https://img.shields.io/badge/Vue-3-42B883) ![License](https://img.shields.io/badge/license-MIT-green)
 
 Java 电商后端（Spring Boot 3）：商品与秒杀活动、Redis + Lua 原子扣减库存、RocketMQ 异步下单与超时关单、JWT 登录与商户/订单接口，前端为 Vue 3 单页应用。
+
+## 速览
+
+Java 后端 + Vue 3 前端的一体化电商，两条业务线：限时抢购与普通多规格商品销售。
+
+- 抢购链路：Redis + Lua 原子扣减，RocketMQ 异步落单，超时关单双保险（延迟消息 + 兜底扫描）。
+- 普通交易闭环：SKU / 购物车 / 收货地址 / 下单 / 支付 / 履约 / 整单退款。
+- AI 能力由独立 Python 服务承载，Java 只做鉴权、限流、内部票据签发与降级。
+
+AI 导购与商品检索在独立仓库：[Logos-solipsism/tradepilot](https://github.com/Logos-solipsism/tradepilot)。
 
 ## 技术栈
 
@@ -178,9 +190,9 @@ trademall/
 
 ## 测试
 
-```bash
-cd server && mvn -o test
-```
+后端 338 个单元测试（`mvn -o test`，纯单测，不起 Spring 上下文、不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（42 个模块）。
+
+CI 只跑这两步：后端 `mvn -B test` 与前端 `npm ci && npm run build`（见 `.github/workflows/ci.yml`）。
 
 ## 许可
 
