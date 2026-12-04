@@ -1,18 +1,25 @@
 package com.trademall.common.cache;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
+import com.trademall.common.trace.TraceUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -45,12 +52,40 @@ public class RedisCacheClient {
     @Value("${trademall.cache.null-value-ttl-seconds:30}")
     private long nullValueTtlSeconds;
 
-    /** 后台重建线程池：重建是"尽力而为"的动作，失败也不影响本次请求 */
-    private final ExecutorService rebuildPool = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "cache-rebuild");
-        t.setDaemon(true);
-        return t;
-    });
+    /**
+     * 重建线程池的队列容量。必须是明确数字，不能是"放得下就行"。
+     */
+    private static final int REBUILD_QUEUE_CAPACITY = 200;
+
+    /**
+     * 后台重建线程池。
+     *
+     * <p><b>为什么不用 {@code Executors.newFixedThreadPool}</b>：它用的是无界 {@code LinkedBlockingQueue}。
+     * 缓存大面积失效时（一次批量 evict、或 Redis 重启后大量 key 同时逻辑过期），
+     * 重建任务会无限堆积——每个任务还持有 loader 闭包和 key 字符串——最终 OOM。
+     *
+     * <p><b>为什么不用 CallerRunsPolicy</b>：它让提交任务的请求线程自己跑重建，
+     * 等于把「异步重建」变回「同步 rebuild」，把耗时操作塞回用户请求路径，
+     * 正好废掉逻辑过期的意义。
+     *
+     * <p>所以用有界队列 + AbortPolicy：队列满时显式拒绝，由 {@link #asyncRebuild} 捕获后降级——
+     * 放弃本次重建、继续读旧值。丢一次重建只是「这次没刷新」；阻塞请求或 OOM 是事故。
+     */
+    private final ExecutorService rebuildPool = new ThreadPoolExecutor(
+            4, 8,
+            60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(REBUILD_QUEUE_CAPACITY),
+            new ThreadFactory() {
+                private final AtomicInteger seq = new AtomicInteger();
+
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "cache-rebuild-" + seq.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                }
+            },
+            new ThreadPoolExecutor.AbortPolicy());
 
     /**
      * 按「逻辑过期」策略读取缓存。
@@ -183,21 +218,69 @@ public class RedisCacheClient {
         if (!Boolean.TRUE.equals(got)) {
             return;
         }
-        rebuildPool.submit(() -> {
-            try {
-                log.info("缓存逻辑过期，异步重建 key={}", key);
-                countLoad(key);
-                T loaded = loader.get();
-                if (loaded != null) {
-                    writeWithLogicExpire(key, loaded, logicTtlSeconds);
-                } else {
-                    redis.opsForValue().set(key, NULL_MARK, Duration.ofSeconds(nullValueTtlSeconds));
-                }
-            } catch (Exception e) {
-                log.warn("异步重建缓存失败 key={}, cause={}", key, e.getMessage());
-            } finally {
-                redis.delete(lockKey);
+        // 提交前先把父线程的 traceId 抓下来：任务真正跑起来时，请求线程可能已经结束、
+        // MDC 已经被 TraceIdFilter 清掉了，那时再读 current() 就是空串。
+        String parentTraceId = TraceUtil.current();
+        try {
+            rebuildPool.submit(() -> runWithTraceId(parentTraceId, key, logicTtlSeconds, loader, lockKey));
+        } catch (RejectedExecutionException rejected) {
+            // 队列已满（积压超过 REBUILD_QUEUE_CAPACITY）：放弃本次重建。
+            // 请求继续读旧值，不影响可用性。
+            //
+            // 关键：这里必须把刚拿到的 SETNX 锁删掉。
+            // 如果直接 return，锁会挂满 10 秒 TTL——这 10 秒内所有本该触发重建的请求
+            // 都会因为 setIfAbsent 失败而静默跳过重建，缓存就一直是旧的，
+            // 一次队列打满会演变成「这段时间内谁也没重建成功」。
+            log.warn("缓存重建队列已满，放弃本次重建 key={}, capacity={}", key, REBUILD_QUEUE_CAPACITY);
+            deleteLockQuietly(lockKey);
+        }
+    }
+
+    /**
+     * 在重建线程里带上发起方的 traceId 执行重建任务。
+     *
+     * <p><b>为什么是「还原」而不是「清空」</b>：重建线程池是<b>共享</b>的，线程会被复用。
+     * 进来时 MDC 里可能还残留着上一个任务的 traceId；清空只能保证这次干净，
+     * 但只要本次任务中途抛异常，那个残留值就会留给下一个任务。
+     * 所以先备份当前值 → 设置父线程的 traceId → finally 里恢复备份。
+     *
+     * <p><b>这与 MQ 消费端的写法不同，是对的做法</b>：MQ 消费者（如 {@code OrderCreateConsumer}）
+     * 用的是 {@code TraceUtil.start(...)} + {@code clear()}，因为消费线程是"一条消息一个回合"
+     * 的一次性语义，清空即可；而这里借的是共享池，必须还原。
+     */
+    private <T> void runWithTraceId(String traceId, String key, long logicTtlSeconds,
+                                    Supplier<T> loader, String lockKey) {
+        String previous = MDC.get(TraceUtil.MDC_KEY);
+        TraceUtil.start(traceId);
+        try {
+            log.info("缓存逻辑过期，异步重建 key={}", key);
+            countLoad(key);
+            T loaded = loader.get();
+            if (loaded != null) {
+                writeWithLogicExpire(key, loaded, logicTtlSeconds);
+            } else {
+                redis.opsForValue().set(key, NULL_MARK, Duration.ofSeconds(nullValueTtlSeconds));
             }
-        });
+        } catch (Exception e) {
+            log.warn("异步重建缓存失败 key={}, cause={}", key, e.getMessage());
+        } finally {
+            // 还原而不是清空：线程是复用的，清空会把借用方原有的上下文一起抹掉
+            if (previous == null) {
+                TraceUtil.clear();
+            } else {
+                MDC.put(TraceUtil.MDC_KEY, previous);
+            }
+            // 只在任务真正执行过之后才删锁（见下方拒绝分支的说明）
+            deleteLockQuietly(lockKey);
+        }
+    }
+
+    /** 删锁失败只记日志：锁有 TTL 兜底，不能因为删锁失败影响主流程 */
+    private void deleteLockQuietly(String lockKey) {
+        try {
+            redis.delete(lockKey);
+        } catch (Exception e) {
+            log.warn("释放重建锁失败（等 TTL 自动过期） lockKey={}, cause={}", lockKey, e.getMessage());
+        }
     }
 }
