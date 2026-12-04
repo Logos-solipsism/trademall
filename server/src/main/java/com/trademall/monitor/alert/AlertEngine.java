@@ -9,9 +9,11 @@ import io.micrometer.core.instrument.distribution.ValueAtPercentile;
 import io.micrometer.core.instrument.search.Search;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -37,16 +39,25 @@ public class AlertEngine {
     private static final Logger log = LoggerFactory.getLogger(AlertEngine.class);
     private static final String DEFAULT_NUMERATOR_TAG = MetricsNames.TAG_RESULT;
 
+    /** 告警冷却 key 前缀：value 无意义，靠 TTL 过期表示"冷却结束" */
+    private static final String COOLDOWN_KEY_PREFIX = "alert:cooldown:";
+
     private final MeterRegistry registry;
     private final MonitorProperties properties;
     private final List<AlertChannel> channels;
+    /**
+     * 冷却判定的共享存储。<b>必须跨实例共享</b>，否则多副本部署时每个实例各算各的冷却，
+     * 同一条告警会被发 N 次（N = 实例数），值班群直接被告警淹没。
+     */
+    private final StringRedisTemplate redis;
     private final CumulativeDelta delta = new CumulativeDelta();
-    private final Map<String, Instant> lastAlertAt = new LinkedHashMap<>();
 
-    public AlertEngine(MeterRegistry registry, MonitorProperties properties, List<AlertChannel> channels) {
+    public AlertEngine(MeterRegistry registry, MonitorProperties properties,
+                       List<AlertChannel> channels, StringRedisTemplate redis) {
         this.registry = registry;
         this.properties = properties;
         this.channels = channels == null ? List.of() : channels;
+        this.redis = redis;
     }
 
     @Scheduled(fixedDelayString = "${trademall.monitor.alert.check-interval-millis:30000}")
@@ -103,7 +114,7 @@ public class AlertEngine {
         if (!AlertRuleEvaluator.breaches(rule, window)) {
             return;
         }
-        if (!cooldownElapsed(rule, now)) {
+        if (!tryAcquireDispatch(rule)) {
             return;
         }
         dispatch(rule, window, now);
@@ -148,7 +159,6 @@ public class AlertEngine {
     }
 
     private void dispatch(AlertRule rule, AlertRuleEvaluator.WindowSnapshot window, Instant now) {
-        lastAlertAt.put(rule.id(), now);
         double observed = AlertRuleEvaluator.observedValue(rule, window);
         AlertEvent event = new AlertEvent(
                 rule.id(),
@@ -190,13 +200,32 @@ public class AlertEngine {
         return sb.toString();
     }
 
-    private boolean cooldownElapsed(AlertRule rule, Instant now) {
-        Instant last = lastAlertAt.get(rule.id());
-        if (last == null) {
+    /**
+     * 抢占本次告警的发送权：<b>原子操作，多实例下只有一个能抢到</b>。
+     *
+     * <p>用 {@code SET key 1 NX EX cooldown} 实现：
+     * <ul>
+     *   <li>{@code NX} 保证只有一个实例能写成功——抢到 = 本次该发，没抢到 = 别的实例已经发了；</li>
+     *   <li>{@code EX cooldownSeconds} 让 key 在冷却期后自动过期，不需要额外的清理任务，
+     *       也不需要记录"上次告警时间"再比较差值。</li>
+     * </ul>
+     *
+     * <p><b>为什么不能用进程内 Map</b>：Map 是每个 JVM 一份的，
+     * 三个副本就会各发一次、冷却也各算各的，等于没有降噪。
+     *
+     * <p><b>Redis 不可用时选择放行（fail-open）</b>：宁可多发一条重复告警，
+     * 也不能因为 Redis 抖动把真实故障的告警全部吞掉。
+     */
+    private boolean tryAcquireDispatch(AlertRule rule) {
+        long cooldownSeconds = Math.max(1L, rule.cooldownSeconds());
+        String key = COOLDOWN_KEY_PREFIX + rule.id();
+        try {
+            Boolean got = redis.opsForValue().setIfAbsent(key, "1", Duration.ofSeconds(cooldownSeconds));
+            return Boolean.TRUE.equals(got);
+        } catch (Exception e) {
+            log.warn("ALERT 冷却抢占失败，本次放行发送 ruleId={} error={}", rule.id(), e.toString());
             return true;
         }
-        long elapsedMillis = now.toEpochMilli() - last.toEpochMilli();
-        return elapsedMillis >= rule.cooldownSeconds() * 1000L;
     }
 
     /** 分子标签：未显式配置时取 {@code tags + {result: failure}}。 */

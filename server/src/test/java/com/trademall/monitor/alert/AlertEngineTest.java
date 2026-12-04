@@ -19,6 +19,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 直接 new 出来调 tick()，不启动 Spring、不起调度器。
  */
 class AlertEngineTest {
+    /**
+     * 冷却判定依赖共享存储；单测不连 Redis，用**带状态的假实现**代替 mock。
+     * <p>为什么不能用 mock 恒返回 true：那样等于"每次都能抢到发送权"，冷却永远不会生效，
+     * 「冷却期内不重复告警」这条断言语义就被架空了。这里用一个进程内 Set 模拟 NX 语义：
+     * 同一个 key 第一次 setIfAbsent 成功，之后直到 TTL 过期才可能再次成功——单测里不推进时钟，
+     * 所以同一 key 只会成功一次，正好对应"冷却期内不再发"。
+     */
+    private static org.springframework.data.redis.core.StringRedisTemplate cooldownStore() {
+        org.springframework.data.redis.core.StringRedisTemplate redis =
+                org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        org.springframework.data.redis.core.ValueOperations<String, String> ops =
+                org.mockito.Mockito.mock(org.springframework.data.redis.core.ValueOperations.class);
+        java.util.Set<String> taken = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        org.mockito.Mockito.when(redis.opsForValue()).thenReturn(ops);
+        org.mockito.Mockito.when(ops.setIfAbsent(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(java.time.Duration.class)))
+                .thenAnswer(inv -> taken.add(inv.getArgument(0)));
+        return redis;
+    }
+
 
     private final List<AlertEvent> events = new ArrayList<>();
     private final AlertChannel recorder = new AlertChannel() {
@@ -38,7 +60,7 @@ class AlertEngineTest {
     void firstTickOnlyEstablishesBaseline() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AlertEngine engine = new AlertEngine(registry, properties(rule("mq-dlq", AlertMetricKind.COUNT,
-                MetricsNames.MQ_DLQ, Map.of(), null, 0d, 1, 300)), List.of(recorder));
+                MetricsNames.MQ_DLQ, Map.of(), null, 0d, 1, 300)), List.of(recorder), cooldownStore());
 
         Counter dlq = registry.counter(MetricsNames.MQ_DLQ, MetricsNames.TAG_TOPIC, "t");
         dlq.increment();
@@ -52,7 +74,7 @@ class AlertEngineTest {
     void secondTickBreachesAndCooldownSuppresses() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AlertEngine engine = new AlertEngine(registry, properties(rule("mq-dlq", AlertMetricKind.COUNT,
-                MetricsNames.MQ_DLQ, Map.of(), null, 0d, 1, 600)), List.of(recorder));
+                MetricsNames.MQ_DLQ, Map.of(), null, 0d, 1, 600)), List.of(recorder), cooldownStore());
 
         Counter dlq = registry.counter(MetricsNames.MQ_DLQ, MetricsNames.TAG_TOPIC, "t");
         engine.tick();
@@ -74,7 +96,7 @@ class AlertEngineTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AlertRule rule = new AlertRule("ai-chat-error-rate", AlertLevel.CRITICAL, AlertMetricKind.ERROR_RATE,
                 MetricsNames.AI_CHAT, Map.of(), null, 0.2d, 300, 600, 5, null);
-        AlertEngine engine = new AlertEngine(registry, properties(rule), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(rule), List.of(recorder), cooldownStore());
 
         engine.tick();
 
@@ -100,7 +122,7 @@ class AlertEngineTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         AlertRule rule = new AlertRule("http-5xx-rate", AlertLevel.WARN, AlertMetricKind.ERROR_RATE,
                 "http.server.requests", Map.of(), Map.of("outcome", "SERVER_ERROR"), 0.05d, 300, 600, 4, null);
-        AlertEngine engine = new AlertEngine(registry, properties(rule), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(rule), List.of(recorder), cooldownStore());
 
         engine.tick();
 
@@ -121,7 +143,7 @@ class AlertEngineTest {
         MonitorProperties properties = properties(rule("mq-dlq", AlertMetricKind.COUNT,
                 MetricsNames.MQ_DLQ, Map.of(), null, 0d, 1, 600));
         properties.setEnabled(false);
-        AlertEngine engine = new AlertEngine(registry, properties, List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties, List.of(recorder), cooldownStore());
 
         Counter dlq = registry.counter(MetricsNames.MQ_DLQ, MetricsNames.TAG_TOPIC, "t");
         engine.tick();
@@ -135,7 +157,7 @@ class AlertEngineTest {
     @DisplayName("规则列表为空时 tick 不抛异常")
     void emptyRulesAreSafe() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
-        AlertEngine engine = new AlertEngine(registry, new MonitorProperties(), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, new MonitorProperties(), List.of(recorder), cooldownStore());
         engine.tick();
         assertTrue(events.isEmpty());
     }

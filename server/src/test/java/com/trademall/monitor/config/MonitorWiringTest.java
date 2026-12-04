@@ -23,6 +23,10 @@ class MonitorWiringTest {
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withBean(io.micrometer.core.instrument.MeterRegistry.class, SimpleMeterRegistry::new)
             .withBean(RestClient.Builder.class, RestClient::builder)
+            // AlertEngine 的冷却判定依赖共享存储（多实例防重复告警），
+            // 这里只验证装配，不验证 Redis 行为，给一个 mock 即可（不连真实 Redis）。
+            .withBean(org.springframework.data.redis.core.StringRedisTemplate.class,
+                    () -> org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class))
             .withUserConfiguration(MonitorConfig.class, AiMetrics.class, MqMetrics.class,
                     AlertEngine.class, LogAlertChannel.class, WeComWebhookAlertChannel.class);
 

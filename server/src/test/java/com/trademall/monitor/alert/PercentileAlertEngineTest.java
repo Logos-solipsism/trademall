@@ -24,6 +24,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>正因为分位不可做差，这条链路<b>没有</b>「首次 tick 只建基线」的语义：第一次 tick 就会判定。
  */
 class PercentileAlertEngineTest {
+    /**
+     * 冷却判定依赖共享存储；单测不连 Redis，用**带状态的假实现**代替 mock。
+     * <p>为什么不能用 mock 恒返回 true：那样等于"每次都能抢到发送权"，冷却永远不会生效，
+     * 「冷却期内不重复告警」这条断言语义就被架空了。这里用一个进程内 Set 模拟 NX 语义：
+     * 同一个 key 第一次 setIfAbsent 成功，之后直到 TTL 过期才可能再次成功——单测里不推进时钟，
+     * 所以同一 key 只会成功一次，正好对应"冷却期内不再发"。
+     */
+    private static org.springframework.data.redis.core.StringRedisTemplate cooldownStore() {
+        org.springframework.data.redis.core.StringRedisTemplate redis =
+                org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        org.springframework.data.redis.core.ValueOperations<String, String> ops =
+                org.mockito.Mockito.mock(org.springframework.data.redis.core.ValueOperations.class);
+        java.util.Set<String> taken = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        org.mockito.Mockito.when(redis.opsForValue()).thenReturn(ops);
+        org.mockito.Mockito.when(ops.setIfAbsent(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(java.time.Duration.class)))
+                .thenAnswer(inv -> taken.add(inv.getArgument(0)));
+        return redis;
+    }
+
 
     private static final String METER = "http.server.requests";
 
@@ -79,7 +101,7 @@ class PercentileAlertEngineTest {
         // 所以断言一律拿"从 meter 读回的真实值"当基准，不硬编码 2000。
         assertTrue(realP99 > 1_500d, "前提：真实 P99 已超阈值 1500ms，实际 " + realP99);
 
-        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder), cooldownStore());
         engine.tick();
 
         assertEquals(1, events.size(), "P99 " + realP99 + "ms 超过阈值 1500ms 应当告警");
@@ -103,7 +125,7 @@ class PercentileAlertEngineTest {
 
         // 阈值卡在两个分位之间：只有取"最坏"才会触发，取平均或者随便挑一个都可能不报
         double threshold = fastP99 + (slowP99 - fastP99) / 2d;
-        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(threshold, 20)), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(threshold, 20)), List.of(recorder), cooldownStore());
         engine.tick();
 
         assertEquals(1, events.size(), "慢接口的 P99 应该把整体拉过阈值");
@@ -117,7 +139,7 @@ class PercentileAlertEngineTest {
         p99Timer(registry, "/api/slow", 49, 2_000L);
         assertTrue(p99Of(registry, "/api/slow") > 1_500d, "前提：P99 已超标");
 
-        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder), cooldownStore());
         engine.tick();
 
         assertTrue(events.isEmpty(), "49 个样本 < minSamples=50，不应告警");
@@ -130,17 +152,17 @@ class PercentileAlertEngineTest {
         p99Timer(registry, "/api/ok", 60, 1_000L);
         double realP99 = p99Of(registry, "/api/ok");
 
-        AlertEngine above = new AlertEngine(registry, properties(p99Rule(realP99 + 1d, 50)), List.of(recorder));
+        AlertEngine above = new AlertEngine(registry, properties(p99Rule(realP99 + 1d, 50)), List.of(recorder), cooldownStore());
         above.tick();
         assertTrue(events.isEmpty(), "阈值比真实 P99 高 1ms，不应告警");
 
         // 边界：阈值恰好等于真实 P99
-        AlertEngine boundary = new AlertEngine(registry, properties(p99Rule(realP99, 50)), List.of(recorder));
+        AlertEngine boundary = new AlertEngine(registry, properties(p99Rule(realP99, 50)), List.of(recorder), cooldownStore());
         boundary.tick();
         assertTrue(events.isEmpty(), "恰好等于阈值不触发，实际 P99=" + realP99);
 
         // 反向确认：阈值比真实 P99 低 1ms 就一定告警，证明上面不是"永远不报"
-        AlertEngine below = new AlertEngine(registry, properties(p99Rule(realP99 - 1d, 50)), List.of(recorder));
+        AlertEngine below = new AlertEngine(registry, properties(p99Rule(realP99 - 1d, 50)), List.of(recorder), cooldownStore());
         below.tick();
         assertEquals(1, events.size(), "阈值比真实 P99 低 1ms 应当告警");
     }
@@ -156,7 +178,7 @@ class PercentileAlertEngineTest {
         assertEquals(0, plain.takeSnapshot().percentileValues().length, "前提：该 timer 不含任何分位数据");
         assertTrue(plain.count() >= 50, "前提：样本数已过门槛，排除'因为样本不足才不报'");
 
-        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder), cooldownStore());
         assertDoesNotThrow(engine::tick, "百分位缺失不能抛异常");
         assertTrue(events.isEmpty(), "没有任何分位数据时一律不告警");
     }
@@ -165,7 +187,7 @@ class PercentileAlertEngineTest {
     @DisplayName("2d'：meter 完全不存在时也不抛异常、不告警")
     void missingMeterIsFailSafe() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
-        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder), cooldownStore());
         assertDoesNotThrow(engine::tick);
         assertTrue(events.isEmpty());
     }
@@ -181,7 +203,7 @@ class PercentileAlertEngineTest {
                 AlertMetricKind.PERCENTILE_MS, METER, Map.of(), null, 1_500d, 300, 600, 50, null);
         assertEquals(0.99d, nullPercentile.percentileOrDefault(), 1e-9);
 
-        AlertEngine engine = new AlertEngine(registry, properties(nullPercentile), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(nullPercentile), List.of(recorder), cooldownStore());
         engine.tick();
 
         assertEquals(1, events.size());
@@ -194,7 +216,7 @@ class PercentileAlertEngineTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         p99Timer(registry, "/api/slow", 60, 2_000L);
 
-        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder));
+        AlertEngine engine = new AlertEngine(registry, properties(p99Rule(1_500d, 50)), List.of(recorder), cooldownStore());
         engine.tick();
         engine.tick();
         assertEquals(1, events.size(), "600 秒冷却期内第二次 tick 不应重复告警");
