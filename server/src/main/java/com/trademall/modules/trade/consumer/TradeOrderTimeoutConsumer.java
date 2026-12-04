@@ -1,6 +1,6 @@
 package com.trademall.modules.trade.consumer;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.common.mq.MqEvents;
 import com.trademall.common.mq.MqIdempotentRepository;
 import com.trademall.common.mq.MqTopics;

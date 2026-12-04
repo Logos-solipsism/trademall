@@ -1,7 +1,7 @@
 package com.trademall.modules.mq.consumer;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.common.cache.RedisCacheClient;
 import com.trademall.common.mq.MqEvents;
 import com.trademall.common.mq.MqIdempotentRepository;

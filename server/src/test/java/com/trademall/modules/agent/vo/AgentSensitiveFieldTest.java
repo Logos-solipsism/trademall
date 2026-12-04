@@ -1,6 +1,6 @@
 package com.trademall.modules.agent.vo;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.common.exception.BizException;
 import com.trademall.modules.agent.service.AgentCatalogQueryService;
 import com.trademall.modules.sku.mapper.ProductSkuMapper;

@@ -10,7 +10,7 @@ import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -62,7 +62,7 @@ class AuthInterceptorTest {
         UserContext.LoginUser loginUser = UserContext.get();
         assertNotNull(loginUser);
         assertEquals("unknown-ip", loginUser.clientIp());
-        verify(redis).expire("session:token:9003", 24, TimeUnit.HOURS);
+        verify(redis).expire("session:token:9003", Duration.ofHours(24));
     }
 
     @Test

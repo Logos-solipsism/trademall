@@ -70,7 +70,7 @@ class CartServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.add(11L, 0));
 
         assertEquals("购买数量需在 1~99 之间", error.getMessage());
-        verify(cartMapper, never()).insert(any());
+        verify(cartMapper, never()).insert(any(CartItem.class));
     }
 
     @Test
@@ -79,7 +79,7 @@ class CartServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.add(11L, 100));
 
         assertEquals("购买数量需在 1~99 之间", error.getMessage());
-        verify(cartMapper, never()).insert(any());
+        verify(cartMapper, never()).insert(any(CartItem.class));
     }
 
     @Test
@@ -90,7 +90,7 @@ class CartServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.add(11L, 1));
 
         assertEquals("商品已下架", error.getMessage());
-        verify(cartMapper, never()).insert(any());
+        verify(cartMapper, never()).insert(any(CartItem.class));
     }
 
     @Test
@@ -102,7 +102,7 @@ class CartServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.add(11L, 3));
 
         assertEquals("库存不足", error.getMessage());
-        verify(cartMapper, never()).insert(any());
+        verify(cartMapper, never()).insert(any(CartItem.class));
     }
 
     @Test
@@ -138,7 +138,7 @@ class CartServiceTest {
         ArgumentCaptor<CartItem> captor = ArgumentCaptor.forClass(CartItem.class);
         verify(cartMapper).updateById(captor.capture());
         assertEquals(Integer.valueOf(5), captor.getValue().getQuantity());
-        verify(cartMapper, never()).insert(any());
+        verify(cartMapper, never()).insert(any(CartItem.class));
     }
 
     @Test
@@ -153,8 +153,8 @@ class CartServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.add(11L, 5));
 
         assertEquals("购物车数量已达上限", error.getMessage());
-        verify(cartMapper, never()).updateById(any());
-        verify(cartMapper, never()).insert(any());
+        verify(cartMapper, never()).updateById(any(CartItem.class));
+        verify(cartMapper, never()).insert(any(CartItem.class));
     }
 
     @Test

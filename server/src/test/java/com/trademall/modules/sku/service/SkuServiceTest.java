@@ -4,7 +4,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.AbstractWrapper;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.common.context.UserContext;
 import com.trademall.common.exception.BizException;
 import com.trademall.modules.product.entity.Product;
@@ -90,7 +90,7 @@ class SkuServiceTest {
 
         assertEquals(403, error.getCode());
         assertEquals("无权为该商品创建 SKU", error.getMessage());
-        verify(skuMapper, never()).insert(any());
+        verify(skuMapper, never()).insert(any(ProductSku.class));
     }
 
     @Test
@@ -102,7 +102,7 @@ class SkuServiceTest {
                 () -> service.create(5L, "RED-42", Map.of("颜色", "红"), 0, 10));
 
         assertEquals("售价必须大于 0", error.getMessage());
-        verify(skuMapper, never()).insert(any());
+        verify(skuMapper, never()).insert(any(ProductSku.class));
     }
 
     @Test
@@ -115,7 +115,7 @@ class SkuServiceTest {
                 () -> service.create(5L, "RED-42", Map.of("颜色", "红"), 1999, 10));
 
         assertEquals("同款商品下规格编码不能重复", error.getMessage());
-        verify(skuMapper, never()).insert(any());
+        verify(skuMapper, never()).insert(any(ProductSku.class));
     }
 
     @Test
@@ -152,7 +152,7 @@ class SkuServiceTest {
 
         assertEquals(403, error.getCode());
         assertEquals("无权修改该 SKU", error.getMessage());
-        verify(skuMapper, never()).updateById(any());
+        verify(skuMapper, never()).updateById(any(ProductSku.class));
     }
 
     @Test

@@ -1,12 +1,11 @@
 package com.trademall.modules.ai.client;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.modules.ai.auth.InternalTicketSigner;
 import com.trademall.modules.ai.client.AgentSearchResponse.Hit;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.web.client.ClientHttpRequestFactories;
-import org.springframework.boot.web.client.ClientHttpRequestFactorySettings;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
@@ -50,12 +49,14 @@ public class AgentSearchClient {
                              @Value("${trademall.ai.search-read-timeout-millis:5000}") int readTimeoutMillis) {
         this.ticketSigner = ticketSigner;
         this.objectMapper = objectMapper;
-        ClientHttpRequestFactorySettings settings = ClientHttpRequestFactorySettings.DEFAULTS
-                .withConnectTimeout(Duration.ofMillis(connectTimeoutMillis))
-                .withReadTimeout(Duration.ofMillis(readTimeoutMillis));
+        // 与 AgentChatClient 同一处替换：Boot 4 移除了 org.springframework.boot.web.client。
+        // 读超时是本类的核心约束（见类注释），必须继续显式生效，故直接设到工厂上。
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(Duration.ofMillis(connectTimeoutMillis));
+        requestFactory.setReadTimeout(Duration.ofMillis(readTimeoutMillis));
         this.restClient = RestClient.builder()
                 .baseUrl(baseUrl)
-                .requestFactory(ClientHttpRequestFactories.get(settings))
+                .requestFactory(requestFactory)
                 .build();
     }
 
@@ -96,7 +97,7 @@ public class AgentSearchClient {
         }
         int code = root.path("code").asInt(0);
         if (code != 0) {
-            String message = root.path("message").asText("");
+            String message = root.path("message").asString("");
             throw new IllegalStateException("Agent 服务返回失败 code=" + code + ", message=" + message);
         }
         JsonNode data = root.path("data");
@@ -128,7 +129,7 @@ public class AgentSearchClient {
 
     private static String text(JsonNode node, String field) {
         JsonNode value = node.path(field);
-        return value.isMissingNode() || value.isNull() ? null : value.asText();
+        return value.isMissingNode() || value.isNull() ? null : value.asString();
     }
 
     private static Integer integer(JsonNode node, String field) {
@@ -156,7 +157,7 @@ public class AgentSearchClient {
                 JsonNode code = root == null ? null : root.path("code");
                 JsonNode message = root == null ? null : root.path("message");
                 if (code != null && code.isNumber()) {
-                    String text = message == null || message.isMissingNode() ? "" : message.asText("");
+                    String text = message == null || message.isMissingNode() ? "" : message.asString("");
                     return "Agent 服务返回 HTTP " + status + ", code=" + code.asInt() + ", message=" + text;
                 }
             } catch (Exception ignored) {

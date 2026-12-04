@@ -10,7 +10,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
 
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
 
 /**
  * 登录拦截器：解析 JWT → 校验 Redis 会话 → 写入 UserContext。
@@ -43,7 +43,7 @@ public class AuthInterceptor implements HandlerInterceptor {
             if (cachedToken == null || !cachedToken.equals(token)) {
                 return reject(response, "登录已失效，请重新登录");
             }
-            redis.expire(sessionKey, 24, TimeUnit.HOURS);
+            redis.expire(sessionKey, Duration.ofHours(24));
             UserContext.set(new UserContext.LoginUser(
                     Long.valueOf(claims.getSubject()),
                     String.valueOf(claims.get("role")),

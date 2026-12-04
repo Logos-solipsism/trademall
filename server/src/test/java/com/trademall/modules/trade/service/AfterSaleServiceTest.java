@@ -11,6 +11,8 @@ import com.trademall.modules.trade.entity.AfterSale;
 import com.trademall.modules.trade.entity.TradeOrder;
 import com.trademall.modules.trade.entity.TradeOrderItem;
 import com.trademall.modules.trade.mapper.AfterSaleMapper;
+import com.trademall.modules.trade.mapper.RefundItemMapper;
+import com.trademall.modules.trade.mapper.RefundOrderMapper;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -53,6 +55,8 @@ class AfterSaleServiceTest {
     private final TradeOrderMapper orderMapper = mock(TradeOrderMapper.class);
     private final TradeOrderItemMapper itemMapper = mock(TradeOrderItemMapper.class);
     private final ProductSkuMapper skuMapper = mock(ProductSkuMapper.class);
+    private final RefundOrderMapper refundOrderMapper = mock(RefundOrderMapper.class);
+    private final RefundItemMapper refundItemMapper = mock(RefundItemMapper.class);
 
     private AfterSaleService service;
 
@@ -66,7 +70,8 @@ class AfterSaleServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new AfterSaleService(afterSaleMapper, orderMapper, itemMapper, skuMapper);
+        service = new AfterSaleService(afterSaleMapper, orderMapper, itemMapper, skuMapper,
+                refundOrderMapper, refundItemMapper);
         UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
     }
 
@@ -120,7 +125,7 @@ class AfterSaleServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.apply("TR-1", "不想要了"));
 
         assertEquals("当前订单状态（PENDING_PAY）不支持退款", error.getMessage());
-        verify(afterSaleMapper, never()).insert(any());
+        verify(afterSaleMapper, never()).insert(any(AfterSale.class));
     }
 
     @Test
@@ -145,7 +150,7 @@ class AfterSaleServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.apply("TR-1", "还是要退"));
 
         assertEquals("该订单已提交过退款申请", error.getMessage());
-        verify(afterSaleMapper, never()).insert(any());
+        verify(afterSaleMapper, never()).insert(any(AfterSale.class));
     }
 
     @Test
@@ -157,7 +162,7 @@ class AfterSaleServiceTest {
                 assertThrows(BizException.class, () -> service.apply("TR-1", "   ")).getMessage());
         assertEquals("退款原因不能超过 200 字",
                 assertThrows(BizException.class, () -> service.apply("TR-1", "退".repeat(201))).getMessage());
-        verify(afterSaleMapper, never()).insert(any());
+        verify(afterSaleMapper, never()).insert(any(AfterSale.class));
     }
 
     @Test

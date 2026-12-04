@@ -115,8 +115,8 @@ class AgentQueryServiceTest {
         Product product = new Product();
         product.setId(22L);
         product.setTitle("商品-22");
-        when(activityMapper.selectBatchIds(any())).thenReturn(List.of(activity));
-        when(productMapper.selectBatchIds(any())).thenReturn(List.of(product));
+        when(activityMapper.selectByIds(any())).thenReturn(List.of(activity));
+        when(productMapper.selectByIds(any())).thenReturn(List.of(product));
 
         List<AgentOrderVO> result = service.orders(9003L, null);
 
@@ -165,12 +165,12 @@ class AgentQueryServiceTest {
         service.orders(9003L, null);
         service.activities(null, 20);
 
-        verify(orderMapper, never()).insert(any());
+        verify(orderMapper, never()).insert(any(SeckillOrder.class));
         verify(orderMapper, never()).update(any(), any());
         verify(orderMapper, never()).delete(any());
-        verify(orderMapper, never()).updateById(any());
+        verify(orderMapper, never()).updateById(any(SeckillOrder.class));
         verify(orderMapper, never()).deleteById(anyLong());
-        verify(activityMapper, never()).insert(any());
+        verify(activityMapper, never()).insert(any(FlashActivity.class));
         verify(activityMapper, never()).update(any(), any());
         verify(activityMapper, never()).deleteById(anyLong());
         verify(activityMapper, never()).increaseStock(anyLong());

@@ -20,12 +20,12 @@ import org.apache.rocketmq.spring.autoconfigure.RocketMQAutoConfiguration;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration;
-import org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration;
-import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
+import org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration;
+import org.springframework.boot.data.redis.autoconfigure.DataRedisRepositoriesAutoConfiguration;
+import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.context.annotation.Import;
 
 import java.net.URI;
@@ -64,8 +64,8 @@ class AgentHttpContractTest {
     @SpringBootApplication(scanBasePackages = "com.trademall.modules.agent", exclude = {
             DataSourceAutoConfiguration.class,
             MybatisPlusAutoConfiguration.class,
-            RedisAutoConfiguration.class,
-            RedisRepositoriesAutoConfiguration.class,
+            DataRedisAutoConfiguration.class,
+            DataRedisRepositoriesAutoConfiguration.class,
             RocketMQAutoConfiguration.class})
     @Import({WebConfig.class, GlobalExceptionHandler.class})
     static class AgentApp {
@@ -74,26 +74,26 @@ class AgentHttpContractTest {
     @LocalServerPort
     int port;
 
-    @MockBean
+    @MockitoBean
     AuthInterceptor authInterceptor;
-    @MockBean
+    @MockitoBean
     ActivityService activityService;
-    @MockBean
+    @MockitoBean
     FlashActivityMapper activityMapper;
-    @MockBean
+    @MockitoBean
     SeckillOrderMapper orderMapper;
-    @MockBean
+    @MockitoBean
     ProductMapper productMapper;
     // /api/agent/products|trade-orders|after-sales 的只读查询依赖这四个 Mapper。
     // 这里只给空 Mock：本类证明的是"真实 Tomcat 上路径与状态码对不对"，
     // 数据组装由 AgentCatalogQueryServiceTest 逐条钉住，两边不重叠。
-    @MockBean
+    @MockitoBean
     ProductSkuMapper productSkuMapper;
-    @MockBean
+    @MockitoBean
     TradeOrderMapper tradeOrderMapper;
-    @MockBean
+    @MockitoBean
     TradeOrderItemMapper tradeOrderItemMapper;
-    @MockBean
+    @MockitoBean
     AfterSaleMapper afterSaleMapper;
 
     private final HttpClient client = HttpClient.newHttpClient();
@@ -133,11 +133,11 @@ class AgentHttpContractTest {
         FlashActivity activity = new FlashActivity();
         activity.setId(11L);
         activity.setTitle("限时抢购-机械键盘");
-        when(activityMapper.selectBatchIds(any())).thenReturn(List.of(activity));
+        when(activityMapper.selectByIds(any())).thenReturn(List.of(activity));
         Product product = new Product();
         product.setId(22L);
         product.setTitle("HHKB Pro 2");
-        when(productMapper.selectBatchIds(any())).thenReturn(List.of(product));
+        when(productMapper.selectByIds(any())).thenReturn(List.of(product));
     }
 
     @Test

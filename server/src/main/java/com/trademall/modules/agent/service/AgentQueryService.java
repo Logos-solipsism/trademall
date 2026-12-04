@@ -88,8 +88,8 @@ public class AgentQueryService {
         // 关联数据按 id 去重后批量取，避免每行都回查一次活动与商品
         List<Long> activityIds = rows.stream().map(SeckillOrder::getActivityId).filter(Objects::nonNull).distinct().toList();
         List<Long> productIds = rows.stream().map(SeckillOrder::getProductId).filter(Objects::nonNull).distinct().toList();
-        List<FlashActivity> activities = activityIds.isEmpty() ? List.of() : activityMapper.selectBatchIds(activityIds);
-        List<Product> products = productIds.isEmpty() ? List.of() : productMapper.selectBatchIds(productIds);
+        List<FlashActivity> activities = activityIds.isEmpty() ? List.of() : activityMapper.selectByIds(activityIds);
+        List<Product> products = productIds.isEmpty() ? List.of() : productMapper.selectByIds(productIds);
 
         return rows.stream().map(order -> new AgentOrderVO(
                         order.getOrderNo(),

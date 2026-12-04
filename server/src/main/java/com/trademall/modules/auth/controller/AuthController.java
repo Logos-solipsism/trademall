@@ -19,8 +19,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.concurrent.TimeUnit;
 
 @Tag(name = "认证")
 @RestController
@@ -71,7 +71,7 @@ public class AuthController {
         }
         String token = jwtUtil.generate(user.getId(), user.getRole());
         // 会话落 Redis：支持服务端踢人、滑动续期
-        redis.opsForValue().set(SESSION_KEY_PREFIX + user.getId(), token, 24, TimeUnit.HOURS);
+        redis.opsForValue().set(SESSION_KEY_PREFIX + user.getId(), token, Duration.ofHours(24));
         return R.ok(new LoginResult(token, user.getId(), user.getNickname(), user.getRole()));
     }
 

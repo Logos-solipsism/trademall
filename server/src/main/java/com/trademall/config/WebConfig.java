@@ -26,7 +26,9 @@ public class WebConfig implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(authInterceptor)
                 .addPathPatterns("/api/**")
-                .excludePathPatterns("/api/auth/**", "/api/agent/**", "/doc.html", "/webjars/**", "/v3/api-docs/**");
+                .excludePathPatterns("/api/auth/**", "/api/agent/**",
+                        // knife4j 换成 springdoc 后文档页从 /doc.html 变成 /swagger-ui.html
+                        "/swagger-ui.html", "/swagger-ui/**", "/webjars/**", "/v3/api-docs/**");
         // 外部 Agent 服务走独立的服务令牌，不进 JWT 链路：鉴权失败一律 401，未配置令牌时 fail-closed
         registry.addInterceptor(agentAuthInterceptor)
                 .addPathPatterns("/api/agent/**");

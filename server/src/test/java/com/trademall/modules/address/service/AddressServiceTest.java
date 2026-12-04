@@ -84,7 +84,14 @@ class AddressServiceTest {
                 () -> service.create("张三", "12345678901", "浙江省", "杭州市", "西湖区", "文三路 1 号", false));
 
         assertEquals("手机号格式不正确", error.getMessage());
-        verify(addressMapper, never()).insert(any());
+        // MyBatis-Plus 3.5.19 起 BaseMapper 新增了批量重载 insert(Collection<T>) / updateById(Collection<T>)，
+        // 与原有的单条 insert(T) / updateById(T) 构成重载。裸 any() 返回 null，对 T 和 Collection<T> 都合法，
+        // 编译器无法选定重载 —— 于是 verify(...).insert(any()) 报 "reference to insert is ambiguous"。
+        // 这里改用带类型的 any(UserAddress.class)，只命中单条重载，编译问题消除。
+        // 语义不变：never() 下参数根本不参与匹配，断言强度与原写法完全一致。
+        // ⚠️ 若将来把 never() 改成 times(n)/atLeastOnce()，参数就会真正参与匹配：
+        //    届时不要沿用带类型的 any（null 实参匹配不上），改用具体实例或 ArgumentCaptor。
+        verify(addressMapper, never()).insert(any(UserAddress.class));
     }
 
     @Test
@@ -125,7 +132,7 @@ class AddressServiceTest {
 
         assertEquals(403, error.getCode());
         assertEquals("无权操作该收货地址", error.getMessage());
-        verify(addressMapper, never()).updateById(any());
+        verify(addressMapper, never()).updateById(any(UserAddress.class));
     }
 
     @Test

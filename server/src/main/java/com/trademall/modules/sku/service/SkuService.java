@@ -1,8 +1,8 @@
 package com.trademall.modules.sku.service;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.common.context.UserContext;
 import com.trademall.common.exception.BizException;
 import com.trademall.modules.product.entity.Product;
@@ -148,7 +148,7 @@ public class SkuService {
         }
         try {
             return objectMapper.writeValueAsString(spec);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new BizException("规格格式不正确");
         }
     }

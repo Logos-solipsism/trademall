@@ -35,6 +35,10 @@ spring:
           min-idle: 4
   jackson:
     default-property-inclusion: non_null
+    # Boot 4 默认换成 Jackson 3，它默认按字母序输出字段（Jackson 2 是按声明顺序）。
+    # 这会让所有响应体的字段顺序变化，而 R{code,message,data} 的顺序是对外契约的一部分，
+    # use-jackson2-defaults 是 Boot 4 官方提供的兼容开关，恢复 Jackson 2 的序列化默认值。
+    use-jackson2-defaults: true
 
 mybatis-plus:
   configuration:

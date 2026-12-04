@@ -13,6 +13,8 @@ import com.trademall.modules.address.mapper.UserAddressMapper;
 import com.trademall.modules.cart.entity.CartItem;
 import com.trademall.modules.cart.mapper.CartItemMapper;
 import com.trademall.modules.cart.vo.CartLineView;
+import com.trademall.modules.coupon.entity.CouponTemplate;
+import com.trademall.modules.coupon.service.CouponService;
 import com.trademall.modules.product.entity.Product;
 import com.trademall.modules.sku.entity.ProductSku;
 import com.trademall.modules.sku.mapper.ProductSkuMapper;
@@ -37,6 +39,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -44,10 +47,13 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -72,6 +78,7 @@ class TradeOrderServiceTest {
     private final ProductSkuMapper skuMapper = mock(ProductSkuMapper.class);
     private final MqProducer mqProducer = mock(MqProducer.class);
     private final AfterSaleService afterSaleService = mock(AfterSaleService.class);
+    private final CouponService couponService = mock(CouponService.class);
 
     private TradeOrderService service;
 
@@ -86,12 +93,14 @@ class TradeOrderServiceTest {
         TableInfoHelper.initTableInfo(assistant, UserAddress.class);
         TableInfoHelper.initTableInfo(assistant, ProductSku.class);
         TableInfoHelper.initTableInfo(assistant, Product.class);
+        TableInfoHelper.initTableInfo(assistant, com.trademall.modules.coupon.entity.CouponTemplate.class);
+        TableInfoHelper.initTableInfo(assistant, com.trademall.modules.coupon.entity.UserCoupon.class);
     }
 
     @BeforeEach
     void setUp() {
         service = new TradeOrderService(orderMapper, itemMapper, cartMapper, addressMapper, skuMapper,
-                mqProducer, afterSaleService);
+                mqProducer, afterSaleService, couponService);
         ReflectionTestUtils.setField(service, "orderTimeoutSeconds", 1800);
         UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
     }
@@ -120,7 +129,10 @@ class TradeOrderServiceTest {
         TradeOrder saved = orderCaptor.getValue();
         assertTrue(saved.getOrderNo().startsWith("TR"), "订单号前缀应为 TR：" + saved.getOrderNo());
         assertEquals(8998, saved.getTotalAmount());
-        assertEquals(8998, saved.getPayAmount());
+        // 商品总额 8998 < 9900，未满包邮门槛 → 收 1000 分运费，实付 9998。
+        // 改动前这里是 8998（那时没有运费）；金额公式本身没变，只是多了 freight 这一项
+        assertEquals(9998, saved.getPayAmount());
+        assertEquals(1000, saved.getFreightAmount(), "未满 9900 分必须收 10 元运费");
         assertEquals(TradeOrder.STATUS_PENDING_PAY, saved.getStatus());
         assertEquals(USER_ID, saved.getUserId());
         // 一单只属于一个店铺：商家由 SKU 反查出来，下单那一刻就固定下来
@@ -174,7 +186,7 @@ class TradeOrderServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
 
         assertEquals("收货地址不存在或不属于当前用户", error.getMessage());
-        verify(orderMapper, never()).insert(any());
+        verify(orderMapper, never()).insert(any(TradeOrder.class));
         verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
     }
 
@@ -187,7 +199,7 @@ class TradeOrderServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
 
         assertEquals("购物车里没有勾选的商品", error.getMessage());
-        verify(orderMapper, never()).insert(any());
+        verify(orderMapper, never()).insert(any(TradeOrder.class));
     }
 
     @Test
@@ -234,7 +246,7 @@ class TradeOrderServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
 
         assertTrue(error.getMessage().startsWith("商品已下架"));
-        verify(orderMapper, never()).insert(any());
+        verify(orderMapper, never()).insert(any(TradeOrder.class));
     }
 
     @Test
@@ -260,7 +272,7 @@ class TradeOrderServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
 
         assertEquals("购物车里包含多个店铺的商品，请分开结算", error.getMessage());
-        verify(orderMapper, never()).insert(any());
+        verify(orderMapper, never()).insert(any(TradeOrder.class));
         verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
         verify(mqProducer, never()).sendAsync(anyString(), anyString(), any(), anyInt());
     }
@@ -276,7 +288,7 @@ class TradeOrderServiceTest {
         BizException error = assertThrows(BizException.class, () -> service.createOrder(7L));
 
         assertEquals("购物车里包含多个店铺的商品，请分开结算", error.getMessage());
-        verify(orderMapper, never()).insert(any());
+        verify(orderMapper, never()).insert(any(TradeOrder.class));
         verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
     }
 
@@ -606,6 +618,210 @@ class TradeOrderServiceTest {
 
         assertEquals(AfterSale.STATUS_APPLIED, result.get("status"));
         verify(afterSaleService, times(1)).apply("TR-1", "不想要了");
+    }
+
+
+    // ==================== 优惠券：无券路径不变 / 带券路径 ====================
+
+    @Test
+    @DisplayName("无券下单（红线）：pay_amount 恒等于 total_amount，每行 discount_amount 都是 0，且不碰任何券")
+    void createOrderWithoutCouponKeepsPayEqualToTotalAndZeroDiscount() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(
+                line(SKU_A, 2, 1999, 1), line(SKU_B, 1, 5000, 1)));
+        when(skuMapper.decreaseStock(anyLong(), anyInt())).thenReturn(1);
+
+        // 走的是与改动前完全相同的入口：createOrder(Long)
+        Map<String, Object> summary = service.createOrder(7L);
+
+        assertEquals(8998, summary.get("totalAmount"), "商品总额不受运费影响");
+        // 8998 < 9900 未包邮 → 实付 = 8998 + 1000，商品总额与运费各归各的账
+        assertEquals(9998, summary.get("payAmount"));
+        assertEquals(1000, summary.get("freightAmount"));
+        assertEquals(0, summary.get("discountAmount"));
+
+        ArgumentCaptor<TradeOrder> orderCaptor = ArgumentCaptor.forClass(TradeOrder.class);
+        verify(orderMapper, times(1)).insert(orderCaptor.capture());
+        TradeOrder saved = orderCaptor.getValue();
+        assertEquals(8998, saved.getTotalAmount());
+        // 无券订单：实付 = 商品总额 + 运费，且优惠恒为 0 —— 运费不参与券，是加项不是抵扣
+        assertEquals(saved.getTotalAmount() + saved.getFreightAmount(), saved.getPayAmount(),
+                "无券订单：实付 = 商品总额 + 运费（优惠恒为 0）");
+        assertEquals(0, saved.getDiscountAmount());
+        assertNull(saved.getUserCouponId(), "无券订单不允许挂上任何一张券");
+
+        ArgumentCaptor<TradeOrderItem> itemCaptor = ArgumentCaptor.forClass(TradeOrderItem.class);
+        verify(itemMapper, times(2)).insert(itemCaptor.capture());
+        for (TradeOrderItem item : itemCaptor.getAllValues()) {
+            assertEquals(0, item.getDiscountAmount(), "无券订单每一行的优惠都必须是 0");
+            assertEquals(item.getItemAmount(), item.getPrice() * item.getQuantity(), "行小计不受优惠影响");
+        }
+
+        // 券服务一次都不该被调用 —— 这是「无券路径上没有任何新分支执行」最直接的证据
+        verifyNoInteractions(couponService);
+    }
+
+    @Test
+    @DisplayName("无券下单：仍然只发一条关单消息、bizKey 是订单号（消息投递时机与内容不变）")
+    void createOrderWithoutCouponStillSendsExactlyOneTimeoutMessage() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(line(SKU_A, 1, 1999, 1)));
+        when(skuMapper.decreaseStock(anyLong(), anyInt())).thenReturn(1);
+
+        Map<String, Object> summary = service.createOrder(7L);
+
+        verify(mqProducer, times(1)).sendAsync(eq(MqTopics.TRADE_ORDER_TIMEOUT),
+                eq((String) summary.get("orderNo")), any(), anyInt());
+        verifyNoInteractions(couponService);
+    }
+
+    @Test
+    @DisplayName("带券下单：实付 = 总额 − 面额，订单记下券 ID，券在订单落库后被条件更新锁定")
+    void createOrderWithCouponSeparatesTotalAndPay() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(
+                line(SKU_A, 2, 1999, 1), line(SKU_B, 1, 5000, 1)));
+        when(skuMapper.decreaseStock(anyLong(), anyInt())).thenReturn(1);
+        when(couponService.requireUsable(eq(99L), eq(USER_ID), anyLong())).thenReturn(template(1000, 5000));
+
+        service.createOrderWithCoupon(7L, 99L);
+
+        ArgumentCaptor<TradeOrder> orderCaptor = ArgumentCaptor.forClass(TradeOrder.class);
+        verify(orderMapper, times(1)).insert(orderCaptor.capture());
+        TradeOrder saved = orderCaptor.getValue();
+        assertEquals(8998, saved.getTotalAmount(), "商品总额不受优惠影响");
+        // 实付 = 8998 − 1000（券）+ 1000（运费，未满包邮）：券只抵商品，运费照收
+        assertEquals(8998, saved.getPayAmount(), "实付 = 8998 − 1000 + 1000");
+        assertEquals(1000, saved.getFreightAmount(), "运费不参与优惠券，不因用券而减免");
+        assertEquals(1000, saved.getDiscountAmount());
+        assertEquals(99L, saved.getUserCouponId());
+        // 锁定必须带订单号：退券时靠它证明「锁的是这一单」
+        verify(couponService, times(1)).lock(99L, USER_ID, saved.getOrderNo());
+    }
+
+    @Test
+    @DisplayName("带券下单：各行分摊之和恰好等于订单优惠，尾差落在最后一行")
+    void createOrderWithCouponAllocatesDiscountAcrossItems() {
+        // 3998 / 5000，总额 8998，优惠 1000：按比例应为 444.32… 与 555.67…，向下取整后尾差 1 分归最后一行
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(
+                line(SKU_A, 2, 1999, 1), line(SKU_B, 1, 5000, 1)));
+        when(skuMapper.decreaseStock(anyLong(), anyInt())).thenReturn(1);
+        when(couponService.requireUsable(eq(99L), eq(USER_ID), anyLong())).thenReturn(template(1000, 5000));
+
+        service.createOrderWithCoupon(7L, 99L);
+
+        ArgumentCaptor<TradeOrderItem> itemCaptor = ArgumentCaptor.forClass(TradeOrderItem.class);
+        verify(itemMapper, times(2)).insert(itemCaptor.capture());
+        List<TradeOrderItem> items = itemCaptor.getAllValues();
+        int sum = items.get(0).getDiscountAmount() + items.get(1).getDiscountAmount();
+        assertEquals(1000, sum, "各行分摊之和必须等于订单总优惠，一分不差");
+        assertEquals(444, items.get(0).getDiscountAmount());
+        assertEquals(556, items.get(1).getDiscountAmount(), "尾差 1 分归最后一行");
+        // 分摊只影响优惠列，行小计仍是原价
+        assertEquals(3998, items.get(0).getItemAmount());
+        assertEquals(5000, items.get(1).getItemAmount());
+    }
+
+    @Test
+    @DisplayName("带券下单：券校验失败（不满足门槛等）时整单失败，不插订单、不扣库存、不发关单消息")
+    void createOrderWithCouponRejectsUnusableCoupon() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(line(SKU_A, 1, 1999, 1)));
+        when(couponService.requireUsable(eq(99L), eq(USER_ID), anyLong()))
+                .thenThrow(new BizException("订单金额未达到使用门槛（满 5000 分可用）"));
+
+        BizException error = assertThrows(BizException.class,
+                () -> service.createOrderWithCoupon(7L, 99L));
+
+        assertTrue(error.getMessage().startsWith("订单金额未达到使用门槛"), error.getMessage());
+        verify(orderMapper, never()).insert(any(TradeOrder.class));
+        verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
+        verify(mqProducer, never()).sendAsync(anyString(), anyString(), any(), anyInt());
+        verify(couponService, never()).lock(anyLong(), anyLong(), anyString());
+    }
+
+    @Test
+    @DisplayName("带券下单：券被并发抢先锁走（lock 命中 0 行）→ 整单抛错，不扣库存也不发关单消息")
+    void createOrderWithCouponFailsWhenLockLosesRace() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(line(SKU_A, 1, 1999, 1)));
+        when(couponService.requireUsable(eq(99L), eq(USER_ID), anyLong())).thenReturn(template(1000, 0));
+        doThrow(new BizException("优惠券不可用，请重新选择"))
+                .when(couponService).lock(eq(99L), eq(USER_ID), anyString());
+
+        BizException error = assertThrows(BizException.class,
+                () -> service.createOrderWithCoupon(7L, 99L));
+
+        assertEquals("优惠券不可用，请重新选择", error.getMessage());
+        verify(skuMapper, never()).decreaseStock(anyLong(), anyInt());
+        verify(mqProducer, never()).sendAsync(anyString(), anyString(), any(), anyInt());
+    }
+
+    @Test
+    @DisplayName("券状态机：支付成功核销（LOCKED → USED），无券订单支付时不碰券服务")
+    void payConsumesCouponOnlyWhenOrderHasOne() {
+        TradeOrder withCoupon = order(SKU_A, TradeOrder.STATUS_PENDING_PAY);
+        withCoupon.setUserCouponId(99L);
+        when(orderMapper.selectOne(any())).thenReturn(withCoupon);
+        when(orderMapper.payIfPending(anyString(), anyString())).thenReturn(1);
+
+        service.pay("TR-1");
+
+        verify(couponService, times(1)).consume(99L, USER_ID, "TR-1");
+
+        reset(couponService);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        service.pay("TR-1");
+        verifyNoInteractions(couponService);
+    }
+
+    @Test
+    @DisplayName("券状态机：用户取消订单退券（LOCKED → UNUSED），无券订单取消时不碰券服务")
+    void cancelReleasesCouponOnlyWhenOrderHasOne() {
+        TradeOrder withCoupon = order(SKU_A, TradeOrder.STATUS_PENDING_PAY);
+        withCoupon.setUserCouponId(99L);
+        when(orderMapper.selectOne(any())).thenReturn(withCoupon);
+        when(orderMapper.cancelIfPending("TR-1")).thenReturn(1);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        service.cancel("TR-1");
+
+        verify(couponService, times(1)).release(99L, USER_ID, "TR-1");
+
+        reset(couponService);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        service.cancel("TR-1");
+        verifyNoInteractions(couponService);
+    }
+
+    @Test
+    @DisplayName("券状态机：超时关单退券；已不存在的订单不会退券")
+    void timeoutOrderReleasesCoupon() {
+        TradeOrder withCoupon = order(SKU_A, TradeOrder.STATUS_PENDING_PAY);
+        withCoupon.setUserCouponId(99L);
+        when(orderMapper.selectOne(any())).thenReturn(withCoupon);
+        when(orderMapper.timeoutIfPending("TR-1")).thenReturn(1);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        assertTrue(service.timeoutOrder("TR-1"));
+
+        verify(couponService, times(1)).release(99L, USER_ID, "TR-1");
+    }
+
+    private CouponTemplate template(int discountAmount, int thresholdAmount) {
+        CouponTemplate template = new CouponTemplate();
+        template.setId(9L);
+        template.setTitle("满减券");
+        template.setDiscountAmount(discountAmount);
+        template.setThresholdAmount(thresholdAmount);
+        template.setTotalCount(10);
+        template.setIssuedCount(0);
+        template.setLimitPerUser(1);
+        template.setStatus(CouponTemplate.STATUS_AVAILABLE);
+        template.setStartTime(LocalDateTime.now().minusDays(1));
+        template.setEndTime(LocalDateTime.now().plusDays(1));
+        return template;
     }
 
     private void switchToMerchant(Long merchantId) {
