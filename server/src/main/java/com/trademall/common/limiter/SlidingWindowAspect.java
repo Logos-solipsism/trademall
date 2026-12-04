@@ -60,8 +60,21 @@ public class SlidingWindowAspect {
 
         // 客户端 IP 先算一次：IP 维度拿它当分桶身份，被限流时拿它记违规，同一个请求只解析一次。
         String clientIp = currentClientIp();
+        Long userId = UserContext.userId();
+
+        // 账号维度的封禁在这里检查：过滤器层（BlacklistFilter）早于鉴权、拿不到 userId，
+        // 那一层只能按 IP 挡匿名刷；已经登录的人要用「封账号」而不是「封 IP」来惩罚，
+        // 否则同一个 NAT 出口下的其它用户会被一起挡住。
+        if (blacklistService.isUserBanned(userId)) {
+            log.warn("账号在黑名单中，请求被拒绝(未进入限流), userId={}, method={}", userId, method.getName());
+            throw BizException.tooManyRequests("账号已被临时限制，请稍后再试");
+        }
+
         String identity = switch (annotation.dimension()) {
-            case USER -> String.valueOf(UserContext.userId() == null ? "anonymous" : UserContext.userId());
+            // USER 维度未登录时【不能】共用一个 "anonymous" 桶：
+            // 那样所有匿名请求会挤进同一个桶，一个人刷就把别人的额度吃光（等于给攻击者一个 DoS 入口）。
+            // 所以退回按 IP 分桶——和 IP 分支同一个道理，只是换个方向。
+            case USER -> userId != null ? String.valueOf(userId) : ("anon-ip:" + clientIp);
             // 未登录接口（比如登录、注册）走不到拦截器，UserContext 是空的，
             // 这时必须从当前 HTTP 请求里取真实 IP —— 否则所有客户端的登录请求会挤进同一个桶，
             // 变成"全局限流"，一个人刷就能把别人挡住。
@@ -76,17 +89,14 @@ public class SlidingWindowAspect {
         boolean allowed = limiter.tryAcquire(bucketKey, annotation.windowSeconds(),
                 annotation.maxRequests(), member);
         if (!allowed) {
-            // 被限流即计一次违规：同一个 IP 反复被限流说明它在刷，累计到阈值就提前封掉，
-            // 让后续请求在 BlacklistFilter 层就被拒——不用再跑这段 Lua。
-            //
-            // 这里记的必须是【客户端 IP】，不是分桶身份 identity：
-            // 黑名单只按 IP 查（BlacklistService#isBanned + BlacklistFilter），
-            // USER 维度下 identity 是 userId、GLOBAL 维度下是字符串 "global"，
-            // 拿它们去记会写出 black:list:{userId} / black:list:global 这种没人查的死 key，
-            // 主链路（抢购/支付都是 USER 维度）的封禁就完全失效。
-            // 拿不到有效 IP 不用特判：BlacklistService 会忽略 unknown-ip 与空白。
+            // 被限流即计一次违规，同时记在 IP 与账号两个维度上：
+            //   - IP 维度：挡「没有身份的匿名刷」，由 BlacklistFilter 在鉴权前拦；
+            //   - 账号维度：惩罚只落在这个账号上，不影响同 IP 的其它用户（切面层上方已检查）。
+            // 注意这里传的是【客户端 IP + userId】，不是分桶身份 identity：
+            // identity 在 GLOBAL 维度下是字符串 "global"，拿它记会写出没人查的死 key。
+            // 拿不到有效 IP / 未登录都不用特判，recordViolation 内部会跳过对应维度。
             // 失败在 BlacklistService 内部被吞掉（fail-open），不会影响 429 的抛出。
-            blacklistService.recordViolation(clientIp);
+            blacklistService.recordViolation(clientIp, userId);
             log.warn("触发滑动窗口限流, key={}, method={}", bucketKey, method.getName());
             throw BizException.tooManyRequests(annotation.message());
         }

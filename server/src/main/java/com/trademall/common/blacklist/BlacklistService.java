@@ -40,6 +40,9 @@ public class BlacklistService {
 
     private static final String BAN_KEY_PREFIX = "black:list:";
     private static final String VIOLATION_KEY_PREFIX = "black:violation:";
+    /** 账号维度的封禁/计数 key：与 IP 维度分开，互不影响 */
+    private static final String USER_BAN_KEY_PREFIX = "black:user:";
+    private static final String USER_VIOLATION_KEY_PREFIX = "black:user-violation:";
 
     private final StringRedisTemplate redis;
 
@@ -79,24 +82,44 @@ public class BlacklistService {
     }
 
     /**
-     * 记一次违规。ip 无效直接返回（不计数，否则无头请求会挤进同一个桶把别人封了）；
-     * 达到阈值就封禁并清掉计数，重新开始统计。
+     * 记一次违规，<b>同时作用于 IP 与账号两个维度</b>。
      *
-     * <p><b>参数必须是客户端 IP，不能传用户身份</b>（userId / role / "global" 这类分桶身份）：
-     * 封禁名单只有 {@link #isBanned(String)} 一个读取口，而它的两个调用方
-     * （BlacklistFilter 与压测取证接口）都只用客户端 IP 去查 {@code black:list:{ip}}。
-     * 传身份进来只会写出没人查的死 key，封禁静默失效。
+     * <p>为什么要两个维度：限流是按业务维度分桶的（见 {@code SlidingWindowAspect}），
+     * 抢购/支付/AI 对话都是 USER 维度，被刷的是某个账号。如果违规只记在 IP 上，
+     * 同一个 NAT 出口（公司、学校、网吧）下的其它用户会被一起挡住——这是真实事故级别的误伤。
      *
-     * <p>边界说明：限流是按维度分桶的，但<b>违规一律记在该请求的客户端 IP 上</b>
-     * —— 所以 USER 维度（抢购/支付）被限流时，惩罚落在 IP、不落在账号：同一个 IP 下的其它账号
-     * 也会被一起挡住。账号级封禁要把检查点挪到鉴权之后（按 userId 封、按 userId 查），
-     * 本项目不做这件事；账号维度由 Redis 会话失效（改密码/封号）承担。
+     * <p><b>两个维度的分工</b>：
+     * <ul>
+     *   <li>{@code ip} 非空：照旧记 IP 维度。它挡的是「没有身份的匿名刷」，
+     *       由 {@code BlacklistFilter} 在鉴权之前检查，被拒后连限流 Lua 都不用跑。</li>
+     *   <li>{@code userId} 非空（鉴权之后才拿得到）：记账号维度，封也只封这个账号。
+     *       {@code SlidingWindowAspect} 会在执行业务方法前检查它。密钥与 IP 维度完全分开。</li>
+     * </ul>
+     *
+     * <p><b>参数校验</b>：ip 无效时跳过 IP 维度（不计数，否则无头请求会挤进同一个桶把别人封了）；
+     * userId 为 null 时跳过账号维度（未登录接口本来就没有账号）。
+     * 两者都无效直接返回。
+     *
+     * <p>任一维度写失败都只 log.warn，绝不上抛——限流路径不能因为黑名单写失败而报错。
      */
-    public void recordViolation(String ip) {
-        // 总开关关闭时连计数都不写：禁用期攒下的违规会在重新打开开关的瞬间集体生效
-        if (!enabled || !isValidIp(ip)) {
+    public void recordViolation(String ip, Long userId) {
+        if (!enabled) {
             return;
         }
+        if (isValidIp(ip)) {
+            recordIpViolation(ip);
+        }
+        if (userId != null) {
+            recordUserViolation(userId);
+        }
+    }
+
+    /** 兼容旧调用：只有 IP 时记 IP 维度 */
+    public void recordViolation(String ip) {
+        recordViolation(ip, null);
+    }
+
+    private void recordIpViolation(String ip) {
         try {
             String violationKey = violationKey(ip);
             Long count = redis.opsForValue().increment(violationKey);
@@ -114,8 +137,44 @@ public class BlacklistService {
                         ip, count, banSeconds);
             }
         } catch (Exception e) {
-            // 绝不上抛：限流路径不能因为黑名单写失败而报错
-            log.warn("记录黑名单违规失败（忽略）, ip={}, cause={}", ip, e.getMessage());
+            log.warn("记录 IP 维度违规失败（忽略）, ip={}, cause={}", ip, e.getMessage());
+        }
+    }
+
+    private void recordUserViolation(Long userId) {
+        try {
+            String violationKey = userViolationKey(userId);
+            Long count = redis.opsForValue().increment(violationKey);
+            if (count == null) {
+                return;
+            }
+            if (count == 1L) {
+                redis.expire(violationKey, Duration.ofSeconds(violationWindowSeconds));
+            }
+            if (count >= violationThreshold) {
+                redis.opsForValue().set(userBanKey(userId), "1", Duration.ofSeconds(banSeconds));
+                redis.delete(violationKey);
+                log.warn("账号违规次数达到阈值已封禁, userId={}, violations={}, banSeconds={}",
+                        userId, count, banSeconds);
+            }
+        } catch (Exception e) {
+            log.warn("记录账号维度违规失败（忽略）, userId={}, cause={}", userId, e.getMessage());
+        }
+    }
+
+    /**
+     * 该账号是否已被封禁。<b>只能在鉴权之后调用</b>（过滤器层还没有 userId）。
+     * 总开关关闭 / userId 为空 / Redis 异常都返回 false（fail-open）。
+     */
+    public boolean isUserBanned(Long userId) {
+        if (!enabled || userId == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(redis.hasKey(userBanKey(userId)));
+        } catch (Exception e) {
+            log.warn("账号封禁查询失败, 降级放行 userId={}, cause={}", userId, e.getMessage());
+            return false;
         }
     }
 
@@ -128,6 +187,18 @@ public class BlacklistService {
             redis.delete(List.of(banKey(ip), violationKey(ip)));
         } catch (Exception e) {
             log.warn("重置黑名单失败（忽略）, ip={}, cause={}", ip, e.getMessage());
+        }
+    }
+
+    /** 删除该账号的封禁与违规计数，压测/测试清场用 */
+    public void resetUser(Long userId) {
+        if (userId == null) {
+            return;
+        }
+        try {
+            redis.delete(List.of(userBanKey(userId), userViolationKey(userId)));
+        } catch (Exception e) {
+            log.warn("重置账号黑名单失败（忽略）, userId={}, cause={}", userId, e.getMessage());
         }
     }
 
@@ -156,5 +227,13 @@ public class BlacklistService {
 
     private String violationKey(String ip) {
         return VIOLATION_KEY_PREFIX + ip;
+    }
+
+    private String userBanKey(Long userId) {
+        return USER_BAN_KEY_PREFIX + userId;
+    }
+
+    private String userViolationKey(Long userId) {
+        return USER_VIOLATION_KEY_PREFIX + userId;
     }
 }

@@ -19,6 +19,7 @@ import java.lang.reflect.Method;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -117,7 +118,7 @@ class SlidingWindowAspectTest {
     }
 
     @Test
-    @DisplayName("被限流时记的是客户端 IP（IP 维度下身份恰好也等于 IP，只解析一次）")
+    @DisplayName("IP 维度被限流：违规记客户端 IP，且不带账号（未登录没有 userId）")
     void rejectedRecordsViolationWithRequestIp() throws Throwable {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setRemoteAddr("10.1.2.3");
@@ -126,12 +127,12 @@ class SlidingWindowAspectTest {
 
         assertThrows(BizException.class, () -> aspect.around(pointOf("ipApi")));
 
-        // IP 维度下 clientIp 既当分桶身份也当违规 IP，同一个请求只解析一次
-        verify(blacklistService).recordViolation("10.1.2.3");
+        // 双维度记录：IP 走 IP 维度，未登录时 userId 为 null（service 内部跳过账号维度）
+        verify(blacklistService).recordViolation("10.1.2.3", null);
     }
 
     @Test
-    @DisplayName("USER 维度被限流：分桶按 userId，但违规记在客户端 IP 上（绝不用 userId 记违规）")
+    @DisplayName("USER 维度被限流：分桶按 userId，违规同时记 IP 与账号两个维度")
     void userDimensionRecordsViolationAgainstIpNotUserId() throws Throwable {
         // 已登录用户：拦截器已经把自己的 IP 解析结果写进上下文
         UserContext.set(new UserContext.LoginUser(9003L, "BUYER", "10.1.2.3"));
@@ -144,9 +145,8 @@ class SlidingWindowAspectTest {
         verify(limiter).tryAcquire(key.capture(), anyInt(), anyInt(), anyString());
         assertEquals("rate:seckill:USER:9003", key.getValue());
 
-        // 但违规必须记在 IP 上：黑名单只按 IP 查，记成 9003 会写出没人查的死 key
-        verify(blacklistService).recordViolation("10.1.2.3");
-        verify(blacklistService, org.mockito.Mockito.never()).recordViolation("9003");
+        // 双维度：IP 维度挡匿名刷，账号维度精确惩罚这个人，互不覆盖
+        verify(blacklistService).recordViolation("10.1.2.3", 9003L);
     }
 
     @Test
@@ -163,8 +163,8 @@ class SlidingWindowAspectTest {
         verify(limiter).tryAcquire(key.capture(), anyInt(), anyInt(), anyString());
         assertEquals("rate:global_api:GLOBAL:global", key.getValue());
 
-        verify(blacklistService).recordViolation("10.1.2.3");
-        verify(blacklistService, org.mockito.Mockito.never()).recordViolation("global");
+        // 绝不用字符串 "global" 当违规身份：service 只接受 ip + userId
+        verify(blacklistService).recordViolation("10.1.2.3", null);
     }
 
     @Test
@@ -177,7 +177,7 @@ class SlidingWindowAspectTest {
         // 429 照常抛出，说明记违规这一步没有把异常带出来
         assertThrows(BizException.class, () -> aspect.around(pointOf("userApi")));
 
-        verify(blacklistService).recordViolation(ClientIpResolver.UNKNOWN_IP);
+        verify(blacklistService).recordViolation(ClientIpResolver.UNKNOWN_IP, null);
     }
 
     @Test
@@ -188,6 +188,6 @@ class SlidingWindowAspectTest {
 
         aspect.around(pointOf("userApi"));
 
-        verify(blacklistService, org.mockito.Mockito.never()).recordViolation(anyString());
+        verify(blacklistService, org.mockito.Mockito.never()).recordViolation(anyString(), any());
     }
 }
