@@ -19,6 +19,7 @@ import com.trademall.modules.trade.entity.TradeOrder;
 import com.trademall.modules.trade.entity.TradeOrderItem;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import com.trademall.modules.trade.stream.OrderStatusNotifier;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -67,6 +68,8 @@ class FreightTest {
     private final MqProducer mqProducer = mock(MqProducer.class);
     private final AfterSaleService afterSaleService = mock(AfterSaleService.class);
     private final CouponService couponService = mock(CouponService.class);
+    /** 推送是副作用：这里用替身，本类只关心运费，推送时序见 OrderStatusNotifierTest */
+    private final OrderStatusNotifier statusNotifier = mock(OrderStatusNotifier.class);
 
     private TradeOrderService service;
 
@@ -87,7 +90,7 @@ class FreightTest {
     @BeforeEach
     void setUp() {
         service = new TradeOrderService(orderMapper, itemMapper, cartMapper, addressMapper, skuMapper,
-                mqProducer, afterSaleService, couponService);
+                mqProducer, afterSaleService, couponService, statusNotifier);
         ReflectionTestUtils.setField(service, "orderTimeoutSeconds", 1800);
         UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
     }

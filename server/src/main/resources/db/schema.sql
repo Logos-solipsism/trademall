@@ -17,6 +17,27 @@ CREATE TABLE IF NOT EXISTS sys_user (
     UNIQUE KEY uk_phone (phone)
 ) ENGINE = InnoDB COMMENT '用户表';
 
+-- 商品类目表（三级类目树）
+-- 用 parent_id + level 两条自关联路径而不是「一张表一个层级」：
+-- 三个层级各建一张表，会让「按类目筛商品要包含子类目」变成三段不同的 join，
+-- 每加一层就要改一次查询；自关联表则只有一个 parent_id 索引要吃。
+--
+-- level 是冗余列而不是「按 parent 递归算出来」：树的深度被业务钉死在 3（见 CategoryService 的建类目校验），
+-- 把层级落库让「取某个类目的子树」不必递归求深度，也让越级挂载（二级挂到三级下面）在写入时就能被拒。
+-- 代价是移动类目要同时改后代的 level —— 但本批不提供「移动类目」，宁可不做也不留一个会算错的接口。
+CREATE TABLE IF NOT EXISTS product_category (
+    id          BIGINT      NOT NULL AUTO_INCREMENT,
+    parent_id   BIGINT      NOT NULL DEFAULT 0 COMMENT '父类目 ID；0 表示一级类目（刻意不用 NULL：NULL 参与不了索引等值匹配，也做不了 DEFAULT）',
+    name        VARCHAR(50) NOT NULL COMMENT '类目名：同级允许重名，重名属于运营排版问题，不属于数据完整性问题',
+    level       TINYINT     NOT NULL DEFAULT 1 COMMENT '层级 1/2/3：由 parent 的 level + 1 推得，写入时校验，最大 3',
+    sort        INT         NOT NULL DEFAULT 0 COMMENT '同级排序（小的在前）；同值再按 id 升序，保证两次请求顺序一致',
+    status      TINYINT     NOT NULL DEFAULT 1 COMMENT '1启用 0停用：停用类目不出现在树上，其下商品也不再被该类目筛出来',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_parent (parent_id)
+) ENGINE = InnoDB COMMENT '商品类目表（三级）';
+
 -- 商品表（金额统一用「分」存整数，避免浮点误差）
 CREATE TABLE IF NOT EXISTS product (
     id           BIGINT       NOT NULL AUTO_INCREMENT,
@@ -26,11 +47,17 @@ CREATE TABLE IF NOT EXISTS product (
     origin_price INT          NOT NULL DEFAULT 0 COMMENT '原价（分）',
     cover_color  VARCHAR(20)  NOT NULL DEFAULT '#4f7cff' COMMENT '演示用：前端据此渲染商品色块',
     status       TINYINT      NOT NULL DEFAULT 1 COMMENT '1上架 0下架',
+    category_id  BIGINT       NOT NULL DEFAULT 0 COMMENT '所属类目（product_category.id）；0 表示未归类，不会被任何类目筛选命中',
+    rating_avg   INT          NOT NULL DEFAULT 0 COMMENT '评分均值 × 10（4.7 分存 47）：整数存，全程不出现浮点；0 表示暂无评价',
+    review_count INT          NOT NULL DEFAULT 0 COMMENT '评价条数：与 rating_avg 在同一条条件 UPDATE 里原子自增，两者永远同进同退',
+    rating_sum   INT          NOT NULL DEFAULT 0 COMMENT '评分总和（分×10 的累加）：rating_avg 的唯一计算依据，存它才能保证均值与评价提交顺序无关',
+    favorite_count INT        NOT NULL DEFAULT 0 COMMENT '收藏数：由条件 UPDATE 增量维护（+1 只在 user_favorite 真的插进一行时执行，-1 带 WHERE favorite_count > 0）；不做 count(*)',
     deleted      TINYINT      NOT NULL DEFAULT 0,
     create_time  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     update_time  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
-    KEY idx_merchant (merchant_id)
+    KEY idx_merchant (merchant_id),
+    KEY idx_category (category_id)
 ) ENGINE = InnoDB COMMENT '商品表';
 
 -- 抢购活动表
@@ -187,6 +214,8 @@ CREATE TABLE IF NOT EXISTS trade_order (
     pay_trade_no   VARCHAR(64)  NULL COMMENT '支付网关流水号',
     pay_time       DATETIME     NULL,
     ship_time      DATETIME     NULL COMMENT '发货时间',
+    express_company VARCHAR(30) NOT NULL DEFAULT '' COMMENT '快递公司：与 tracking_no 成对填写，两者都空表示自送/无需物流',
+    tracking_no    VARCHAR(50)  NOT NULL DEFAULT '' COMMENT '运单号：与 express_company 成对填写，两者都空表示自送/无需物流',
     finish_time    DATETIME     NULL COMMENT '确认收货（交易完成）时间',
     cancel_time    DATETIME     NULL,
     cancel_reason  VARCHAR(50)  NULL COMMENT 'TIMEOUT/CANCELLED',
@@ -198,7 +227,9 @@ CREATE TABLE IF NOT EXISTS trade_order (
     UNIQUE KEY uk_order_no (order_no),
     KEY idx_user (user_id),
     KEY idx_merchant (merchant_id),
-    KEY idx_status (status)
+    KEY idx_status (status),
+    -- 商家报表：按「商家 + 支付时间区间」聚合（说明见文件末尾 ⑧）
+    KEY idx_merchant_pay_time (merchant_id, pay_time)
 ) ENGINE = InnoDB COMMENT '普通交易订单表';
 
 -- 普通订单明细表：下单时把 SKU 编码/规格/单价抄成快照，商家之后改价改名不影响历史订单。
@@ -368,6 +399,94 @@ CREATE TABLE IF NOT EXISTS refund_item (
 ) ENGINE = InnoDB COMMENT '退款明细表（退的哪一行、几件、多少钱）';
 
 
+-- ============ 商品评价 ============
+-- uk_order_item 是「同一订单行只能评一次」的唯一保障，也是这条业务规则的数据库兜底：
+-- 应用层的「查一下有没有评过」只能给人一句人话，管不住并发 —— 两个请求同时读到"没评过"时
+-- 都会去插，只有唯一索引能把第二行拦下来。评价是公开内容，重复两次就是刷屏。
+--
+-- 为什么还要 order_no / user_id / product_id 三列都落库而不靠 order_item_id 反查：
+--   · user_id：评价列表与「我的评价」都会直接按它过滤，join 回订单表只为拿一个已知的归属人，
+--     而归属在插入那一刻就该被钉死（订单表日后若归档，历史评价不该跟着失联）；
+--   · product_id：评分聚合与详情页拉评价都按它走，见下面的 idx_product；
+--   · order_no：售后/风控要按订单看评价，缺了它就要 join 明细表才能知道这条评价属于哪一单。
+--
+-- images 只存字符串（逗号分隔的 URL 或不存），本批不接文件服务 —— 列留着是为了以后加图片评价时
+-- 不必再改一次表结构，而不是承诺这个接口能上传图片。
+CREATE TABLE IF NOT EXISTS product_review (
+    id            BIGINT       NOT NULL AUTO_INCREMENT,
+    order_no      VARCHAR(40)  NOT NULL COMMENT '所属订单号快照',
+    order_item_id BIGINT       NOT NULL COMMENT 'trade_order_item.id：唯一索引落在这里，同一订单行只能评一次',
+    product_id    BIGINT       NOT NULL COMMENT '被评商品：评分聚合与详情页评价列表都按它走',
+    user_id       BIGINT       NOT NULL COMMENT '评价人：插入时从订单抄下来，之后不再回查订单',
+    rating        TINYINT      NOT NULL COMMENT '评分 1~5 分（整数，不存 4.5 这种半个星）',
+    content       VARCHAR(500) NOT NULL DEFAULT '' COMMENT '评价正文',
+    images        VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '图片地址串（逗号分隔）：本批只存字符串，不接文件服务',
+    anonymous     TINYINT      NOT NULL DEFAULT 0 COMMENT '1匿名 0实名：匿名只影响展示，归属与去重照常按 user_id',
+    create_time   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    -- 「同一订单行只能评一次」焊在数据库上：并发 10 个请求，只有一个能插进来
+    UNIQUE KEY uk_order_item (order_item_id),
+    -- 评价列表按 商品 + 时间倒序 翻页；索引顺序必须与 ORDER BY 一致，否则退化成 filesort
+    KEY idx_product (product_id, create_time)
+) ENGINE = InnoDB COMMENT '商品评价表';
+
+-- 物流轨迹表：发货之后「包裹到哪了」。
+--
+-- 只有商家手工追加，不接任何真实快递公司 API —— 这是可解释的取舍：接 API 要签约、要按单号
+-- 逐个轮询并落缓存，而本项目的验收命令是「离线、不需要任何中间件」，接了也验不了。
+-- 手工追加的代价是商家要自己抄，收益是这条链路完全离线可测，且轨迹的写法与真实接口一致
+-- （一条追加 = 一条事件），将来要接 API 时只是把「谁调用 append」换掉，表结构不用动。
+--
+-- 刻意<b>没有 deleted</b>：物流轨迹是<b>不可变的事件流</b>。写错了应该补一条更正
+-- （例如「上一站的到达时间录错了，实际 14:05 到达」），而不是把历史抹掉 ——
+-- 抹掉之后就再也答不上「用户当时看到的是什么」，而这正是售后纠纷里唯一能对质的东西。
+-- 逻辑删除列在这里是有害的：它给了「删掉一条轨迹」一个看起来无害的入口。
+--
+-- 也刻意<b>没有 status 列</b>：轨迹的状态描述就是一段人话（status_desc），
+-- 把它枚举化会立刻遇到「快递公司有 30 种状态而本平台只认 5 种」的映射问题，
+-- 而那张映射表在这个项目里没有任何下游消费者。
+CREATE TABLE IF NOT EXISTS order_logistics_trace (
+    id          BIGINT       NOT NULL AUTO_INCREMENT,
+    order_no    VARCHAR(40)  NOT NULL COMMENT '所属订单号（trade_order.order_no）',
+    trace_time  DATETIME     NOT NULL COMMENT '轨迹发生时间：由商家填写，不是入库时间（补录历史轨迹很常见）',
+    status_desc VARCHAR(100) NOT NULL COMMENT '状态描述，如「【杭州转运中心】已发出」：展示原文，不做枚举',
+    location    VARCHAR(100) NOT NULL DEFAULT '' COMMENT '所在地，可为空串',
+    create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '入库时间：与 trace_time 分开，才能分辨「补录」与「实时上报」',
+    PRIMARY KEY (id),
+    -- 查询恒为「按订单查、按时间正序」：索引顺序必须与 ORDER BY 一致，反过来建就是 filesort
+    KEY idx_order_time (order_no, trace_time)
+) ENGINE = InnoDB COMMENT '订单物流轨迹表（事件流，不可变、无逻辑删除）';
+
+-- 收藏表。
+-- uk_user_product 是「重复收藏幂等」的<b>唯一</b>保障：并发 10 个收藏请求都会读到「没收藏过」，
+-- 前置查询挡不住任何一个，只有唯一索引能让第二个到第十个插入失败。
+-- 而「收藏数只加 1」依赖的正是「插入成功」这个事实 —— 计数绝不能由前置查询驱动。
+CREATE TABLE IF NOT EXISTS user_favorite (
+    id          BIGINT   NOT NULL AUTO_INCREMENT,
+    user_id     BIGINT   NOT NULL COMMENT '收藏人（只来自 UserContext，永远不是请求参数）',
+    product_id  BIGINT   NOT NULL COMMENT '被收藏的商品',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '收藏时间：取消后重收会得到新的一行、新的时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user_product (user_id, product_id),
+    -- 收藏列表按「收藏时间倒序」翻页，索引顺序与 ORDER BY 对齐
+    KEY idx_user_time (user_id, create_time)
+) ENGINE = InnoDB COMMENT '商品收藏表';
+
+-- 浏览记录表。
+-- 与收藏表最大的区别：<b>同一商品只保留一条</b>，再次浏览是更新 browse_time 而不是插新行 ——
+-- 否则翻十次详情页就会在「我的足迹」里留下十行一模一样的商品，这个列表就没人看了。
+-- 这个「更新而非插入」由 uk_user_product + INSERT ... ON DUPLICATE KEY UPDATE 实现，
+-- 见 UserBrowseHistoryMapper 的注释（先查后改会有并发问题，那里写了为什么不选它）。
+CREATE TABLE IF NOT EXISTS user_browse_history (
+    id          BIGINT   NOT NULL AUTO_INCREMENT,
+    user_id     BIGINT   NOT NULL COMMENT '浏览人（未登录不记录：没有身份的足迹既拼不出「我的」，也归不了属）',
+    product_id  BIGINT   NOT NULL COMMENT '被浏览的商品',
+    browse_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最近一次浏览时间：重复浏览只更新这一列',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user_product (user_id, product_id),
+    KEY idx_user_time (user_id, browse_time)
+) ENGINE = InnoDB COMMENT '商品浏览记录表';
+
 -- ============ 增量迁移（已有库执行这一段；新建库由上面对应的 CREATE TABLE 覆盖） ============
 -- 说明：MySQL 不支持 ADD COLUMN IF NOT EXISTS，重复执行会报 Duplicate column name，可按需手工挑选；
 -- 每条语句只加一列 / 一个索引，失败一条不影响其它条。
@@ -393,4 +512,123 @@ ALTER TABLE trade_order_item
 ALTER TABLE trade_order_item
     ADD COLUMN refunded_amount INT NOT NULL DEFAULT 0
         COMMENT '本行已退金额（分，累加）：审批通过时累加，且不许超过 item_amount − discount_amount（这一行真正付掉的钱）' AFTER refunded_quantity;
+
+-- ③ 商品分类 + 评分聚合（本批：三级类目树 / 商品评价）
+-- 三列的 DEFAULT 都不是摆设：老库里的商品本来就存在，ALTER 之后它们会一律落在
+-- category_id=0（未归类，不会被任何类目筛选命中）与 rating_avg=0 / review_count=0（暂无评价）上，
+-- 语义与「从没评过」完全一致，不需要任何回填脚本。
+ALTER TABLE product
+    ADD COLUMN category_id BIGINT NOT NULL DEFAULT 0
+        COMMENT '所属类目（product_category.id）；0 表示未归类，不会被任何类目筛选命中' AFTER status;
+
+ALTER TABLE product
+    ADD COLUMN rating_avg INT NOT NULL DEFAULT 0
+        COMMENT '评分均值 × 10（4.7 分存 47）：整数存，全程不出现浮点；0 表示暂无评价' AFTER category_id;
+
+ALTER TABLE product
+    ADD COLUMN review_count INT NOT NULL DEFAULT 0
+        COMMENT '评价条数：与 rating_avg 在同一条条件 UPDATE 里原子自增，两者永远同进同退' AFTER rating_avg;
+ALTER TABLE product
+    ADD COLUMN rating_sum INT NOT NULL DEFAULT 0
+    COMMENT '评分总和（分×10 的累加）：rating_avg 的唯一计算依据' AFTER review_count;
+
+-- 按类目筛商品走的就是这条索引（含子类目是 IN (...) ，同样是等值匹配）
+ALTER TABLE product
+    ADD KEY idx_category (category_id);
+
+-- ④ 商品评价表（已有的库靠这一条建表；新建库由上面的 CREATE TABLE IF NOT EXISTS 覆盖）
+CREATE TABLE IF NOT EXISTS product_review (
+    id            BIGINT       NOT NULL AUTO_INCREMENT,
+    order_no      VARCHAR(40)  NOT NULL COMMENT '所属订单号快照',
+    order_item_id BIGINT       NOT NULL COMMENT 'trade_order_item.id：唯一索引落在这里，同一订单行只能评一次',
+    product_id    BIGINT       NOT NULL COMMENT '被评商品：评分聚合与详情页评价列表都按它走',
+    user_id       BIGINT       NOT NULL COMMENT '评价人：插入时从订单抄下来，之后不再回查订单',
+    rating        TINYINT      NOT NULL COMMENT '评分 1~5 分（整数，不存 4.5 这种半个星）',
+    content       VARCHAR(500) NOT NULL DEFAULT '' COMMENT '评价正文',
+    images        VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '图片地址串（逗号分隔）：本批只存字符串，不接文件服务',
+    anonymous     TINYINT      NOT NULL DEFAULT 0 COMMENT '1匿名 0实名：匿名只影响展示，归属与去重照常按 user_id',
+    create_time   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_order_item (order_item_id),
+    KEY idx_product (product_id, create_time)
+) ENGINE = InnoDB COMMENT '商品评价表';
+
+-- ⑤ 商品类目树（同样的理由：老库要靠这一条建表）
+CREATE TABLE IF NOT EXISTS product_category (
+    id          BIGINT      NOT NULL AUTO_INCREMENT,
+    parent_id   BIGINT      NOT NULL DEFAULT 0 COMMENT '父类目 ID；0 表示一级类目（刻意不用 NULL：NULL 参与不了索引等值匹配，也做不了 DEFAULT）',
+    name        VARCHAR(50) NOT NULL COMMENT '类目名：同级允许重名，重名属于运营排版问题，不属于数据完整性问题',
+    level       TINYINT     NOT NULL DEFAULT 1 COMMENT '层级 1/2/3：由 parent 的 level + 1 推得，写入时校验，最大 3',
+    sort        INT         NOT NULL DEFAULT 0 COMMENT '同级排序（小的在前）；同值再按 id 升序，保证两次请求顺序一致',
+    status      TINYINT     NOT NULL DEFAULT 1 COMMENT '1启用 0停用：停用类目不出现在树上，其下商品也不再被该类目筛出来',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_parent (parent_id)
+) ENGINE = InnoDB COMMENT '商品类目表（三级）';
+
+-- ⑤ 物流轨迹 + 收藏计数（本批）
+--
+-- 两个列的 DEFAULT 都是空串：老库里的订单本来就「没有快递信息」，
+-- ALTER 之后它们落在 '' 上，语义是「自送 / 无需物流」，不需要任何回填脚本。
+-- 不用 NULL 表示「没填」：这一对字段的校验规则是「要么都填、要么都不填」，
+-- 用 NULL 就得同时处理 '' 与 NULL 两种「空」，校验会退化成三个分支。
+ALTER TABLE trade_order
+    ADD COLUMN express_company VARCHAR(30) NOT NULL DEFAULT ''
+        COMMENT '快递公司：与 tracking_no 成对填写，两者都空表示自送/无需物流' AFTER ship_time;
+
+ALTER TABLE trade_order
+    ADD COLUMN tracking_no VARCHAR(50) NOT NULL DEFAULT ''
+        COMMENT '运单号：与 express_company 成对填写，两者都空表示自送/无需物流' AFTER express_company;
+
+-- 收藏数从 0 起算：老库里的商品确实一次都没被收藏过，语义与「从没收藏」完全一致
+ALTER TABLE product
+    ADD COLUMN favorite_count INT NOT NULL DEFAULT 0
+        COMMENT '收藏数：由条件 UPDATE 增量维护（+1 只在 user_favorite 真的插进一行时执行，-1 带 WHERE favorite_count > 0）；不做 count(*)' AFTER review_count;
+
+-- ⑥ 物流轨迹表（老库靠这一条建表；新建库由上面的 CREATE TABLE IF NOT EXISTS 覆盖）
+CREATE TABLE IF NOT EXISTS order_logistics_trace (
+    id          BIGINT       NOT NULL AUTO_INCREMENT,
+    order_no    VARCHAR(40)  NOT NULL COMMENT '所属订单号（trade_order.order_no）',
+    trace_time  DATETIME     NOT NULL COMMENT '轨迹发生时间：由商家填写，不是入库时间（补录历史轨迹很常见）',
+    status_desc VARCHAR(100) NOT NULL COMMENT '状态描述，如「【杭州转运中心】已发出」：展示原文，不做枚举',
+    location    VARCHAR(100) NOT NULL DEFAULT '' COMMENT '所在地，可为空串',
+    create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '入库时间：与 trace_time 分开，才能分辨「补录」与「实时上报」',
+    PRIMARY KEY (id),
+    KEY idx_order_time (order_no, trace_time)
+) ENGINE = InnoDB COMMENT '订单物流轨迹表（事件流，不可变、无逻辑删除）';
+
+-- ⑦ 收藏表与浏览记录表
+CREATE TABLE IF NOT EXISTS user_favorite (
+    id          BIGINT   NOT NULL AUTO_INCREMENT,
+    user_id     BIGINT   NOT NULL COMMENT '收藏人（只来自 UserContext，永远不是请求参数）',
+    product_id  BIGINT   NOT NULL COMMENT '被收藏的商品',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '收藏时间：取消后重收会得到新的一行、新的时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user_product (user_id, product_id),
+    KEY idx_user_time (user_id, create_time)
+) ENGINE = InnoDB COMMENT '商品收藏表';
+
+CREATE TABLE IF NOT EXISTS user_browse_history (
+    id          BIGINT   NOT NULL AUTO_INCREMENT,
+    user_id     BIGINT   NOT NULL COMMENT '浏览人（未登录不记录：没有身份的足迹既拼不出「我的」，也归不了属）',
+    product_id  BIGINT   NOT NULL COMMENT '被浏览的商品',
+    browse_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最近一次浏览时间：重复浏览只更新这一列',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user_product (user_id, product_id),
+    KEY idx_user_time (user_id, browse_time)
+) ENGINE = InnoDB COMMENT '商品浏览记录表';
+
+-- ⑧ 商家报表的覆盖索引
+--
+-- 报表的三条查询形状完全一致：WHERE merchant_id = ? AND pay_time >= ? AND pay_time < ?
+--   GROUP BY ...（其中两条还要按 pay_time 分组/排序）。
+-- 只靠 idx_merchant 的话，MySQL 会先把这家店的全部历史订单回表捞出来，再逐行比 pay_time ——
+-- 店铺开得越久越慢，而报表恰恰是「每开一次页面就重跑一遍」的查询。
+-- (merchant_id, pay_time) 让「这家店 + 这段时间」直接落在一段连续索引上，回表行数只剩窗口内的那些。
+--
+-- 为什么不把 status 也塞进索引：status 是低基数枚举，作为第三列对区间收窄几乎没有贡献
+-- （pay_time 已经把范围限死了），却会让索引更宽、写入更贵。
+ALTER TABLE trade_order
+    ADD KEY idx_merchant_pay_time (merchant_id, pay_time);
 

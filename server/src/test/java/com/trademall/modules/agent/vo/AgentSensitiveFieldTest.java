@@ -96,9 +96,13 @@ class AgentSensitiveFieldTest {
                 List.of("afterSaleNo", "orderNo", "userId", "merchantId", "amount",
                         "reason", "status", "remark", "refundTime", "createTime"),
                 componentNames(AgentAfterSaleVO.class));
+        // 后三个组件是追加的（兼容变更）：它们必须排在<b>末尾</b>。
+        // record 的组件顺序就是序列化顺序，把新字段插到中间会改变既有字段的位置，
+        // 而那正是下游 Python ProductDoc 按位置/顺序解析时最容易踩的坑。
         assertEqualsList(
                 List.of("id", "title", "description", "originPrice", "coverColor",
-                        "status", "createTime", "skuCount", "minPrice"),
+                        "status", "createTime", "skuCount", "minPrice",
+                        "categoryId", "ratingAvg", "reviewCount"),
                 componentNames(AgentProductVO.class));
         assertEqualsList(
                 List.of("skuId", "skuCode", "specDesc", "price", "stock"),

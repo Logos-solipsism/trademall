@@ -118,7 +118,13 @@ public class AgentCatalogQueryService {
                     product.getStatus(),
                     time(product.getCreateTime()),
                     skus.size(),
-                    minPrice(skus));
+                    minPrice(skus),
+                    // 类目与评分是聚合列/外键列的直接透传，没有额外查询：
+                    // 在目录同步这条路径上再 join 一次类目表，等于给下游的全量索引灌数据时
+                    // 凭空多一次往返，而这三个数字在下游只用来做展示与筛选提示。
+                    product.getCategoryId(),
+                    product.getRatingAvg(),
+                    product.getReviewCount());
         }).toList();
     }
 

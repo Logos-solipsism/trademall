@@ -15,6 +15,7 @@ import com.trademall.modules.trade.mapper.RefundItemMapper;
 import com.trademall.modules.trade.mapper.RefundOrderMapper;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import com.trademall.modules.trade.stream.OrderStatusNotifier;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -39,6 +40,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -57,6 +59,8 @@ class AfterSaleServiceTest {
     private final ProductSkuMapper skuMapper = mock(ProductSkuMapper.class);
     private final RefundOrderMapper refundOrderMapper = mock(RefundOrderMapper.class);
     private final RefundItemMapper refundItemMapper = mock(RefundItemMapper.class);
+    /** 推送是副作用：这里用替身，只断言「推给了谁、推的什么状态」 */
+    private final OrderStatusNotifier statusNotifier = mock(OrderStatusNotifier.class);
 
     private AfterSaleService service;
 
@@ -71,7 +75,7 @@ class AfterSaleServiceTest {
     @BeforeEach
     void setUp() {
         service = new AfterSaleService(afterSaleMapper, orderMapper, itemMapper, skuMapper,
-                refundOrderMapper, refundItemMapper);
+                refundOrderMapper, refundItemMapper, statusNotifier);
         UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
     }
 
@@ -208,6 +212,50 @@ class AfterSaleServiceTest {
         verify(afterSaleMapper, times(1)).refundIfApproved("AS-1");
         verify(orderMapper, times(1)).markRefunded("TR-1");
         verify(skuMapper, times(1)).increaseStock(11L, 2);
+    }
+
+
+    @Test
+    @DisplayName("审批通过后推 REFUNDED 给买家（商家点的是审批，收消息的必须是订单所有者）")
+    void approveNotifiesOrderOwner() {
+        switchToMerchant();
+        when(afterSaleMapper.selectOne(any())).thenReturn(existingAfterSale(AfterSale.STATUS_APPLIED));
+        when(itemMapper.selectList(any())).thenReturn(List.of(item()));
+        when(orderMapper.selectOne(any())).thenReturn(order(TradeOrder.STATUS_PAID));
+        when(afterSaleMapper.approveIfApplied("AS-1")).thenReturn(1);
+        when(afterSaleMapper.refundIfApproved("AS-1")).thenReturn(1);
+        when(orderMapper.markRefunded("TR-1")).thenReturn(1);
+
+        service.approve("AS-1");
+
+        verify(statusNotifier, times(1)).notify("TR-1", USER_ID, TradeOrder.STATUS_REFUNDED);
+    }
+
+    @Test
+    @DisplayName("审批被驳回不推：订单状态没变（REJECTED 是退款单的状态，不是订单的）")
+    void rejectDoesNotNotify() {
+        switchToMerchant();
+        when(afterSaleMapper.selectOne(any())).thenReturn(existingAfterSale(AfterSale.STATUS_APPLIED));
+        when(orderMapper.selectOne(any())).thenReturn(order(TradeOrder.STATUS_PAID));
+        when(afterSaleMapper.rejectIfApplied(eq("AS-1"), anyString())).thenReturn(1);
+
+        service.reject("AS-1", "不符合条件");
+
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("审批步骤失败（条件更新 0 行）不推：事务要回滚，用户不能收到一条钱其实没退的「已退款」")
+    void approveDoesNotNotifyWhenRefundStepFails() {
+        switchToMerchant();
+        when(afterSaleMapper.selectOne(any())).thenReturn(existingAfterSale(AfterSale.STATUS_APPLIED));
+        when(orderMapper.selectOne(any())).thenReturn(order(TradeOrder.STATUS_PAID));
+        when(afterSaleMapper.approveIfApplied("AS-1")).thenReturn(1);
+        when(afterSaleMapper.refundIfApproved("AS-1")).thenReturn(0);
+
+        assertThrows(BizException.class, () -> service.approve("AS-1"));
+
+        verifyNoInteractions(statusNotifier);
     }
 
     @Test

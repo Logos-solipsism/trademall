@@ -111,6 +111,12 @@ trademall/
 - `POST /{orderNo}/confirm` 确认收货（仅已发货）
 - `POST /{orderNo}/after-sale` 申请退款，body `{"reason":"..."}`
 
+`/api/order/stream`（买家，**SSE 长连接**）
+- `GET` 订阅自己的订单状态变更：先推 `{"type":"connected"}`，之后每次状态变更推
+  `{"type":"order_status","orderNo":"...","status":"...","ts":...}`；每 25 秒推一帧 `:ping` 注释帧防代理掐连接
+- 一个用户可开多条连接（多标签页），只推**他自己的**订单；身份只来自 JWT，端点不接受任何 userId 参数
+- 推送在**事务提交之后**才发生（`TransactionSynchronization#afterCommit`），推送失败一律静默
+
 `/api/merchant`（商户）
 - `POST /product` 创建商品，`GET /product/mine` 我的商品
 - `POST /activity` 创建活动，`PUT /activity/{id}` 调整库存，`GET /activity/mine` 我的活动
@@ -124,8 +130,28 @@ trademall/
 
 `/api/merchant/order`（商户，履约发货）
 - `GET /list` 本店订单（最新 50 条）
-- `POST /{orderNo}/ship` 发货（仅已支付未发货）
+- `POST /{orderNo}/ship` 发货（仅已支付未发货），body 可空；填了就传 `{"expressCompany":"顺丰速运","trackingNo":"SF123"}`——**两者要么都填、要么都不填**（都不填表示自送/无需物流），只填一个是 400
+- `POST /{orderNo}/logistics` 追加一条物流轨迹，body `{"traceTime":"2026-01-05T09:00:00","statusDesc":"【杭州】已揽收","location":"杭州"}`；`traceTime` 可空（取当前时间），`statusDesc` 必填；**仅 SHIPPED / COMPLETED 可追加，且追加不改变订单状态**
 - 与退款审批拆成两个 Controller，履约写入和资金审批可以各自限流
+
+`/api/merchant/report`（商户，统计报表；`days` 默认 30、**上限 90，超过直接拒绝不做静默截断**）
+- `GET /overview?days=30` 营业额 / 退款额 / 净收入 / 订单数 / 客单价（全部「分」，整数）
+- `GET /top-products?days=30&limit=10` 销量 Top N（按件数倒序，`limit` 上限 50）
+- `GET /daily?days=30` 按天时间序列（前端画折线；没有成交的那天补 0 而不是缺行）
+- **口径**：营业额只求和 `pay_amount`（实付），不含未支付订单；退款额是**单独一列**，不从营业额里偷偷扣掉
+  （两个数都返回，另给一个 `netAmount` = 营业额 − 退款额）；按天分组用**支付时间 `pay_time`**，不是创建时间；
+  时区统一用服务器本地时区（Java 侧算好区间、`DATE(pay_time)` 分组，两者同源）
+
+`/api/order/{orderNo}/logistics`（买家）
+- `GET` 该订单的物流轨迹（含快递公司 / 运单号 / 发货时间），**只能查自己的**：不存在 404、不是本人的 403
+- 轨迹按 `trace_time` **正序**返回，同一秒内再按 id 升序（补录时很常见）
+
+`/api/favorite`、`/api/browse`（买家，全部按当前登录用户隔离）
+- `POST /favorite/{productId}` 收藏（**幂等**：重复收藏返回 `added=false`，收藏数不会再加）
+- `DELETE /favorite/{productId}` 取消收藏（幂等：没收藏过返回 `removed=false`，**计数不会减成负数**）
+- `GET /favorite/list?page=` 我的收藏（收藏时间倒序，带商品信息；商品下架时保留该行并标 `available=false`）
+- `GET /browse/history?page=` 我的浏览记录（最近浏览在前，**同一商品只出现一次**）
+- 浏览记录由 `GET /api/product/{id}` **自动异步写入**：未登录不记，写入失败静默，且不进入详情接口的返回路径
 
 `/api/agent`（外部 Agent 服务调用，需 `X-Agent-Token`；**全部只读、全部 GET**，供下游 Python AI 服务建索引与查单）
 - `GET /health` 探活
@@ -155,7 +181,7 @@ trademall/
 | `/activities`、`/activity/:id` | 抢购专区 | 活动列表与详情，倒计时 + 抢购 |
 | `/products`、`/product/:id` | 商品 | 普通商品列表与详情（选规格、加购） |
 | `/cart`、`/checkout` | 购物车、结算 | 勾选结算，结算页选收货地址后下单 |
-| `/orders` | 我的订单 | 秒杀订单与普通订单两个页签，普通订单含支付 / 取消 / 确认收货 / 申请退款 |
+| `/orders` | 我的订单 | 秒杀订单与普通订单两个页签，普通订单含支付 / 取消 / 确认收货 / 申请退款；**状态变化由 SSE 实时刷新，不用手动刷新页面** |
 | `/addresses` | 收货地址 | 增删改与设默认 |
 | `/ai/search` | AI 搜索 | 一句话检索商品；**空结果与服务故障分开渲染**（后端故障回 503，不会伪装成"没找到"） |
 | `/ai/chat` | AI 导购 | 多轮对话，sessionId 由前端生成并自持；工具失败降级成一句可读回复，真异常（429 / 断网）才显式报错 |
@@ -182,18 +208,33 @@ trademall/
 - 订单状态机：`PENDING_PAY → PAID → SHIPPED → COMPLETED`（另有 `PENDING_PAY → CANCELLED/TIMEOUT`，`PAID/SHIPPED/COMPLETED → REFUNDED`）。发货与确认收货都是条件 UPDATE（`WHERE status='PAID'` / `WHERE status='SHIPPED'`），并发下只会有一个请求真正改到行，改不到的那次按状态冲突报错，不靠先查后改。`ship_time` / `finish_time` 由同一句 UPDATE 用 `NOW()` 写入，时间戳和状态迁移永远一致。
 - 退款审批的归属按订单判定：`after_sale.merchant_id` 只是申请时抄下的快照，商家能不能批，取决于订单自己的 `merchant_id`。如果按退款单上的快照判权，快照一旦写错或被改，A 店就能批掉 B 店的钱。
 - 退款回补库存只在订单还是 `PAID`（未发货）时做：货已经发出去了，库存早就变成了在途或已签收的实物，把它加回可售库存会让同一件货卖两次；`SHIPPED`/`COMPLETED` 的退款只退钱不动库存。
-- 表结构：`sys_user`、`product`、`flash_activity`、`seckill_order`、`mq_consume_log`、`cache_sync_task`、`product_sku`、`cart_item`、`user_address`、`trade_order`、`trade_order_item`、`after_sale`。
+- 表结构：`sys_user`、`product`、`flash_activity`、`seckill_order`、`mq_consume_log`、`cache_sync_task`、`product_sku`、`cart_item`、`user_address`、`trade_order`、`trade_order_item`、`after_sale`、`product_review`、`product_category`、`order_logistics_trace`、`user_favorite`、`user_browse_history`。
+- 物流轨迹（`order_logistics_trace`）**不存 `deleted`**：它是不可变的事件流，写错了应该补一条更正而不是把历史抹掉 —— 抹掉之后就再也答不上「用户当时看到的物流是什么样」，而那正是售后纠纷里唯一能对质的东西。同样的理由，追加轨迹**不改订单状态**：状态只由发货与确认收货推进，让商户补录一条三天前的轨迹去动状态，等于给「绕过条件 UPDATE」开一个后门。
+- 「没发货就没有物流」写在**追加轨迹那条 SQL 的 WHERE 里**（`INSERT ... SELECT ... WHERE status IN ('SHIPPED','COMPLETED')`），不是先查状态再插入：查与写之间订单可能正好被退款单改成 REFUNDED（发货后退款是合法路径），只有同一条语句里的状态条件能覆盖那一瞬间。命中 0 行就报「订单状态已变化」。
+- **不接真实快递公司 API**（可解释的取舍）：接 API 要签约、要按单号轮询并缓存，而验收命令是「离线、不需要任何中间件」，接了也验不了。轨迹靠商户手工追加，代价是商户要自己抄，收益是这条链路完全离线可测；将来接 API 只是把「谁调用 append」换掉，表结构一行都不用动。
+- 收藏数 `product.favorite_count` 是**冗余聚合**，只由条件 UPDATE 增量维护（不做 `count(*)`）。**加一/减一必须由 `user_favorite` 行的实际增删驱动**，不能由「先查有没有收藏过」驱动 —— 后者在并发下 10 个请求会一起读到「没收藏过」，计数变 10 而表里只有 1 行。减一带 `WHERE favorite_count > 0`，所以即便历史数据偏高，计数在数据库这一层也不可能变成负数。
+- 收藏与取消**各自一个事务**（`@Transactional`）是必须的，不是顺手加的：若两次写不在同一个原子单元里，「A 插入成功 → B 删掉那行 → A 才加一」会让**表里 0 行、计数却是 1**，而且不报任何异常。同事务后 A 的 `INSERT IGNORE` 会持有 `uk_user_product` 那一行的排他锁直到提交，B 的 `DELETE` 必须等它——是 InnoDB 普通行锁 + 唯一索引，不是分布式锁。代价只是同一用户对同一商品的收藏/取消会排队，那本来就是该有的顺序。
+- 收藏用 `INSERT IGNORE`、浏览记录用 `INSERT ... ON DUPLICATE KEY UPDATE`，**两者语义不同所以不能共用一条语句**：收藏的含义是「存在即等价」（收藏时间不该被刷新），浏览记录的含义是「最近一次」（`browse_time` 必须被刷新）。都不是「先查后改」——那样两个人同时查到「没有」就会插入撞唯一索引报 500，或者（没有唯一索引时）留下两行。
+- 浏览记录异步落库用**有界队列 + 固定 2 线程 + AbortPolicy**（`BrowseHistoryRecorder`），不用 `@Async`：Spring 默认的 `SimpleAsyncTaskExecutor` 每任务一个线程且无上限，详情页被打热时会瞬间拉起几千个线程。队列满了就**丢掉这次足迹**——反过来（`CallerRunsPolicy`）会让请求线程自己去做插入，正好在系统最忙的时候把异步失效成同步。
+- 收藏列表不做 N+1：先按用户分页取收藏行，再用一次 `id IN (...)` 批量取本页商品，恒为 2 次往返，与页大小无关（逐条 `selectById` 在 50 条一页时是 51 次）。
 - 对外只读契约（`/api/agent/**`）按「调用方是外部服务」设计，不是给浏览器用的：它只暴露查询，不暴露任何写接口，也不复用内部 Service —— `AgentCatalogQueryService` 只注入 5 个 Mapper 并只调 `selectList`/`selectOne`。冒这个约束的原因是越权写在这个边界上最难被发现：外部服务拿到的 token 一旦泄露，写能力会被放大成资金风险，而只读边界泄露最多是数据可见性问题。
 - 商品目录的 `ORDER BY id ASC` 不是审美选择：下游按 `offset` 增量拉全量建索引，`LIMIT/OFFSET` 本身没有快照语义，只要排序里出现非唯一列（或默认的无序返回），翻页途中插入或删除一条数据就会让相邻两页整体漂移，结果是漏商品或重复商品。按主键升序是最便宜的唯一排序，能保证「上一次拉到的最大 id」是一个可续传的水位线。
 - 商品的 `skuCount` / `minPrice` 用「先分页取本页 id，再 `IN` 批量取 SKU、内存聚合」：逐商品回查在 `limit=100` 时是 101 次往返，且延迟随下游页大小线性放大；批量只有 2 次，且与页大小无关。没有在售 SKU 时 `minPrice` 输出 `null` 而不是 0，是因为 0 会被下游当成「免费」，`null` 才表示「无价可展示」。
 - 只读订单 VO 里没有收货人姓名 / 手机号 / 省市区 / 详细地址这五个字段，这不是「暂时没加」而是刻意的：AI 客服回答「我的订单到哪了」只需要订单号、状态、金额与商品明细，地址对这条链路零价值，却是泄露后无法撤回的隐私。脱敏放在 VO 边界上（而不是在 Controller 里删字段或靠 `@JsonIgnore`），因为 VO 就是序列化契约本身——字段不存在，将来任何人都没法顺手把它加回响应里。
+- 订单状态推送用 **SSE 而不是 WebSocket**（`OrderStreamRegistry`）：`AiController` 已经在用 `SseEmitter`，是同一套 MVC 异步出口，不引新依赖（WebSocket 要加 `spring-boot-starter-websocket`，而验收命令是离线的 `mvn -o`）；这个场景是单向推送，全双工能力用不上；SSE 的帧语义也让"心跳"退化成一帧注释，前端不必为它写分支。注册表是 `ConcurrentHashMap<userId, CopyOnWriteArrayList<SseEmitter>>`：一个用户多标签页都要收到，推送频率远高于注册频率，读多写少正合适。
+- **推送在事务提交之后才发生**（`OrderStatusNotifier` 里 `TransactionSynchronization#afterCommit`）：状态变更与推送如果在同一事务里，事务回滚时用户手机上就已经躺着一条"商家已发货"，而库里订单还是 `PAID` —— 这种不一致没有任何回收手段，消息已经送到浏览器了。推送失败一律只记日志：订单状态是事实，推送是观测，一条断掉的连接不该让一笔已经付成功的钱回滚。
+- **连接泄漏的防线在三个回调上**：`onCompletion` / `onTimeout` / `onError` 都注销，注销后列表空了就把 key 整个移除（用 `remove(key, value)` 而不是无条件 `remove(key)`，否则并发下会把另一个线程刚注册的连接连列表一起丢掉）。推送时单条连接失败**就地静默移除那一条**，绝不让一条死连接中断整轮推送 —— 一个用户关掉一个标签页，另一个必须照常收到。
+- **订单状态推送是单实例的**（已知边界，不是 bug）：注册表在进程内存里，多实例部署时 A 实例推的消息到不了连在 B 实例上的用户，用户能否收到取决于他连到了哪台机器。正确做法是接 Redis Pub/Sub 或 MQ 广播（每个实例订阅后只推给**自己**注册表里的连接），本批不做 —— 它要连带引入消息去重、订阅断线重连、实例上下线这一整套语义。**扩容之前必须先补这一层，不要以为它能跨实例。**
+- 报表按「商家 + 支付时间」建了覆盖索引 `idx_merchant_pay_time`：三条报表查询的形状完全一致（`WHERE merchant_id = ? AND pay_time >= ? AND pay_time < ?`），只靠 `idx_merchant` 会把这家店的全部历史订单回表捞出来再逐行比时间，店铺开得越久越慢。`status` 刻意不放进索引：低基数枚举，对区间收窄没有贡献，只会让索引更宽。
 - 退款单的 `status` 走白名单而不是原样透传：`after_sale.status` 是枚举字符串，透传等于把「未知值返回空列表」伪装成「没有退款」，下游无法区分参数写错和真的没退款；白名单让非法值当场变成业务错误。
 
 监控与告警：Actuator + Micrometer + 阈值告警引擎（见 monitor 包）。
 
 ## 测试
 
-后端 338 个单元测试（`mvn -o test`，纯单测，不起 Spring 上下文、不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（42 个模块）。
+后端 609 个单元测试（`mvn -o test`，纯单测，不起 Spring 上下文、不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（42 个模块）。
+
+其中收藏数的并发正确性由三条不变量用例钉住：并发重复收藏 10 次只能有 1 行且计数只加 1；并发收藏+取消交错后计数恒等于真实行数；并发取消只成功一次且计数恰好回到 0（`FavoriteServiceTest`）。只 verify 一次 `increaseFavoriteCount` 证明不了这三条，所以那里用带真实并发语义的内存替身（`putIfAbsent` 模拟唯一索引、原子读改写模拟条件 UPDATE）跑真线程。
 
 CI 只跑这两步：后端 `mvn -B test` 与前端 `npm ci && npm run build`（见 `.github/workflows/ci.yml`）。
 

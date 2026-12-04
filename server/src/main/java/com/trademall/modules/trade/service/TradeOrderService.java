@@ -20,6 +20,7 @@ import com.trademall.modules.trade.entity.TradeOrder;
 import com.trademall.modules.trade.entity.TradeOrderItem;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import com.trademall.modules.trade.stream.OrderStatusNotifier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -63,6 +64,12 @@ public class TradeOrderService {
     /** 「我的订单」一次最多返回多少条：不做分页，先按上限截断 */
     private static final int LIST_LIMIT = 50;
 
+    /** 快递公司最大长度：与 {@code trade_order.express_company VARCHAR(30)} 对齐 */
+    private static final int EXPRESS_COMPANY_MAX_LENGTH = 30;
+
+    /** 运单号最大长度：与 {@code trade_order.tracking_no VARCHAR(50)} 对齐 */
+    private static final int TRACKING_NO_MAX_LENGTH = 50;
+
     private final TradeOrderMapper orderMapper;
     private final TradeOrderItemMapper itemMapper;
     private final CartItemMapper cartMapper;
@@ -71,6 +78,8 @@ public class TradeOrderService {
     private final MqProducer mqProducer;
     private final AfterSaleService afterSaleService;
     private final CouponService couponService;
+    /** 订单状态变更的实时推送；推送失败绝不影响下单/支付/发货这些事实（见 OrderStatusNotifier 的注释） */
+    private final OrderStatusNotifier statusNotifier;
 
     /** 普通订单的支付截止时间（秒），与延迟消息、兜底扫描共用同一个配置项 */
     @Value("${trademall.trade.order-timeout-seconds:1800}")
@@ -266,9 +275,19 @@ public class TradeOrderService {
      * 所以这里不需要再顺着明细反查 SKU/SPU（那条链路会随商家改挂商品而漂移）。
      *
      * <p>不加 @Transactional：单条条件 UPDATE 自带原子性，没有第二个写操作需要跟它同生共死。
+     * 快递信息与状态在同一条 UPDATE 里落库，所以也不会出现「已发货但运单号是空的」中间态。
+     *
+     * @param expressCompany 快递公司；与 trackingNo <b>成对</b>，两者都空表示「自送 / 无需物流」
+     * @param trackingNo     运单号；与 expressCompany 成对
      */
-    public Map<String, Object> ship(String orderNo) {
+    public Map<String, Object> ship(String orderNo, String expressCompany, String trackingNo) {
         Long merchantId = requireUserId();
+        // 参数校验放在任何一次数据库访问之前：一对填错的快递信息不该先动订单状态再报错，
+        // 那样商家看到的是「发货失败」，而库里已经是 SHIPPED —— 这种半成功最难收拾
+        String[] express = requireExpressPair(expressCompany, trackingNo);
+        String company = express[0];
+        String tracking = express[1];
+
         TradeOrder order = findByOrderNo(orderNo);
         if (order == null) {
             throw new BizException(404, "订单不存在");
@@ -276,11 +295,51 @@ public class TradeOrderService {
         if (!merchantId.equals(order.getMerchantId())) {
             throw new BizException(403, "无权操作该订单");
         }
-        if (orderMapper.shipIfPaid(orderNo) == 0) {
+        if (orderMapper.shipIfPaid(orderNo, company, tracking) == 0) {
             throw new BizException("只有已支付未发货的订单可以发货");
         }
-        log.info("商家发货 orderNo={}, merchantId={}", orderNo, merchantId);
-        return Map.of("orderNo", orderNo, "status", TradeOrder.STATUS_SHIPPED, "message", "已发货");
+        log.info("商家发货 orderNo={}, merchantId={}, expressCompany={}, trackingNo={}",
+                orderNo, merchantId, company, tracking);
+        // 推给买家而不是当前登录用户：这次请求的 UserContext 是商家，收消息的必须是订单所有者。
+        // ship 没有事务（单条条件 UPDATE 自带原子性），notify 内部据此直接推，不会挂在空同步器上
+        statusNotifier.notify(orderNo, order.getUserId(), TradeOrder.STATUS_SHIPPED);
+        Map<String, Object> vo = new LinkedHashMap<>();
+        vo.put("orderNo", orderNo);
+        vo.put("status", TradeOrder.STATUS_SHIPPED);
+        vo.put("expressCompany", company);
+        vo.put("trackingNo", tracking);
+        vo.put("message", "已发货");
+        return vo;
+    }
+
+    /**
+     * 发货时的一对快递信息校验：<b>要么都填、要么都不填</b>。
+     *
+     * <p>为什么不允许「只填公司」或「只填单号」：只填公司的话买家拿着单号去查是空，
+     * 只填单号的话他不知道去哪家查 —— 两种都是「看起来填了、实际查不到」的假数据，
+     * 比干脆说「自送」更糟。两者都空是<b>合法的一种发货方式</b>（同城自送、虚拟商品），
+     * 所以空不是错误，只有「填了一半」才是。
+     *
+     * <p>被否决的做法：在 DTO 上写 {@code @NotBlank} 约束。那会把「都空」也一起拒掉，
+     * 等于逼商家为自送编一个假运单号 —— 校验的目的是拦住错数据，不是逼人编数据。
+     *
+     * @return 长度 2 的数组：[快递公司, 运单号]，两端都已 trim，空值统一成空串
+     */
+    private String[] requireExpressPair(String expressCompany, String trackingNo) {
+        String company = expressCompany == null ? "" : expressCompany.trim();
+        String tracking = trackingNo == null ? "" : trackingNo.trim();
+        if (company.isEmpty() != tracking.isEmpty()) {
+            throw new BizException("快递公司与运单号要么都填，要么都不填（都不填表示自送/无需物流）");
+        }
+        // 长度在这里挡住：DDL 里是 VARCHAR(30)/VARCHAR(50)，超长在 MySQL 上会直接报错或截断，
+        // 截断了的运单号是查不到任何东西的脏数据，必须在入库前变成一句人话
+        if (company.length() > EXPRESS_COMPANY_MAX_LENGTH) {
+            throw new BizException("快递公司不能超过 " + EXPRESS_COMPANY_MAX_LENGTH + " 字");
+        }
+        if (tracking.length() > TRACKING_NO_MAX_LENGTH) {
+            throw new BizException("运单号不能超过 " + TRACKING_NO_MAX_LENGTH + " 字");
+        }
+        return new String[]{company, tracking};
     }
 
     /**
@@ -296,6 +355,7 @@ public class TradeOrderService {
             throw new BizException("只有已发货的订单可以确认收货");
         }
         log.info("买家确认收货 orderNo={}, userId={}", orderNo, userId);
+        statusNotifier.notify(orderNo, userId, TradeOrder.STATUS_COMPLETED);
         return Map.of("orderNo", orderNo, "status", TradeOrder.STATUS_COMPLETED, "message", "已确认收货");
     }
 
@@ -340,6 +400,9 @@ public class TradeOrderService {
             couponService.consume(order.getUserCouponId(), userId, orderNo);
         }
         log.info("普通订单支付成功 orderNo={}, tradeNo={}", orderNo, tradeNo);
+        // pay 是 @Transactional：这一行只是把推送<b>登记</b>到 afterCommit，
+        // 券核销失败导致回滚时它根本不会执行 —— 用户不会收到一个不存在的"已支付"
+        statusNotifier.notify(orderNo, userId, TradeOrder.STATUS_PAID);
         return Map.of("orderNo", orderNo, "status", TradeOrder.STATUS_PAID, "message", "支付成功");
     }
 
@@ -357,6 +420,7 @@ public class TradeOrderService {
         restoreStock(orderNo);
         releaseCoupon(order);
         log.info("用户取消订单并回补库存 orderNo={}", orderNo);
+        statusNotifier.notify(orderNo, userId, TradeOrder.STATUS_CANCELLED);
         return Map.of("orderNo", orderNo, "status", TradeOrder.STATUS_CANCELLED, "message", "订单已取消");
     }
 
@@ -383,6 +447,8 @@ public class TradeOrderService {
         restoreStock(orderNo);
         releaseCoupon(order);
         log.info("普通订单超时关单并回补库存 orderNo={}", orderNo);
+        // 超时关单由 MQ 消费者/兜底扫描触发，没有登录用户，收消息的人只能从订单上取
+        statusNotifier.notify(orderNo, order.getUserId(), TradeOrder.STATUS_TIMEOUT);
         return true;
     }
 
@@ -509,6 +575,10 @@ public class TradeOrderService {
         vo.put("payTradeNo", order.getPayTradeNo());
         vo.put("payTime", format(order.getPayTime()));
         vo.put("shipTime", format(order.getShipTime()));
+        // 快递两列与 ship_time 一起暴露：详情页要能直接回答「寄的哪家、单号多少」，
+        // 而不是让买家去物流页里翻（没追加过轨迹时物流页是空的，但单号其实已经有了）
+        vo.put("expressCompany", order.getExpressCompany() == null ? "" : order.getExpressCompany());
+        vo.put("trackingNo", order.getTrackingNo() == null ? "" : order.getTrackingNo());
         vo.put("finishTime", format(order.getFinishTime()));
         vo.put("cancelTime", format(order.getCancelTime()));
         vo.put("cancelReason", order.getCancelReason());

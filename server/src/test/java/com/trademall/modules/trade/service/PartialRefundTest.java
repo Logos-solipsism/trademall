@@ -17,6 +17,7 @@ import com.trademall.modules.trade.mapper.RefundItemMapper;
 import com.trademall.modules.trade.mapper.RefundOrderMapper;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import com.trademall.modules.trade.stream.OrderStatusNotifier;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -75,6 +76,8 @@ class PartialRefundTest {
     private final ProductSkuMapper skuMapper = mock(ProductSkuMapper.class);
     private final RefundOrderMapper refundOrderMapper = mock(RefundOrderMapper.class);
     private final RefundItemMapper refundItemMapper = mock(RefundItemMapper.class);
+    /** 推送是副作用：这里用替身，只断言「推给了谁、推的什么状态」 */
+    private final OrderStatusNotifier statusNotifier = mock(OrderStatusNotifier.class);
 
     private AfterSaleService service;
 
@@ -90,7 +93,7 @@ class PartialRefundTest {
     @BeforeEach
     void setUp() {
         service = new AfterSaleService(afterSaleMapper, orderMapper, itemMapper, skuMapper,
-                refundOrderMapper, refundItemMapper);
+                refundOrderMapper, refundItemMapper, statusNotifier);
         UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
     }
 

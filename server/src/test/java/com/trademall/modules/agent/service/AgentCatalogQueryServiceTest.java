@@ -224,6 +224,26 @@ class AgentCatalogQueryServiceTest {
     }
 
     @Test
+    @DisplayName("商品目录：categoryId / ratingAvg / reviewCount 原样透传，评分是分×10 的整数（不是浮点）")
+    void productsExposeCategoryAndRating() {
+        Product row = product(1L, "商品-1", 1);
+        row.setCategoryId(303L);
+        row.setRatingAvg(47);
+        row.setReviewCount(9);
+        when(productMapper.selectList(any())).thenReturn(List.of(row));
+        when(productSkuMapper.selectList(any())).thenReturn(List.of(sku(101L, 1L, 29900, 1)));
+
+        AgentProductVO vo = service.products(null, 20, 0).get(0);
+
+        assertEquals(303L, vo.categoryId());
+        assertEquals(47, vo.ratingAvg());
+        assertEquals(9, vo.reviewCount());
+        // 透传不额外查库：这三个值来自 product 行本身，多一次查询就是给全量索引灌数据时白加一次往返
+        verify(productMapper, times(1)).selectList(any());
+        verifyNoMoreInteractions(productMapper);
+    }
+
+    @Test
     @DisplayName("商品目录：没有在售 SKU 时 minPrice 为 null、skuCount 为 0，而不是 0 元")
     void productsWithoutOnSaleSkuHaveNullMinPrice() {
         when(productMapper.selectList(any())).thenReturn(List.of(product(2L, "商品-2", 1)));

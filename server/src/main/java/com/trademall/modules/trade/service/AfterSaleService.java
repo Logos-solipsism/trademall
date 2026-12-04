@@ -14,6 +14,7 @@ import com.trademall.modules.trade.mapper.RefundItemMapper;
 import com.trademall.modules.trade.mapper.RefundOrderMapper;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import com.trademall.modules.trade.stream.OrderStatusNotifier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -69,6 +70,8 @@ public class AfterSaleService {
     private final ProductSkuMapper skuMapper;
     private final RefundOrderMapper refundOrderMapper;
     private final RefundItemMapper refundItemMapper;
+    /** 订单状态变更的实时推送；退款审批成功与否只由数据库状态决定，推送失败不回滚任何一笔钱 */
+    private final OrderStatusNotifier statusNotifier;
 
     /**
      * 买家申请退款。
@@ -169,6 +172,9 @@ public class AfterSaleService {
             log.info("退款完成但不回补库存（已发货/已完成，货已出库） afterSaleNo={}, orderNo={}, orderStatus={}",
                     afterSaleNo, order.getOrderNo(), order.getStatus());
         }
+        // 推送登记在 afterCommit：审批事务若因"退款超出行实付"之类的原因回滚，
+        // 用户就不会收到一条钱其实没退的"已退款"
+        statusNotifier.notify(order.getOrderNo(), order.getUserId(), TradeOrder.STATUS_REFUNDED);
         return Map.of("afterSaleNo", afterSaleNo, "status", AfterSale.STATUS_REFUNDED,
                 "orderNo", order.getOrderNo(), "amount", afterSale.getAmount());
     }
@@ -389,6 +395,9 @@ public class AfterSaleService {
         boolean fullyRefunded = refundOrderMapper.markOrderRefundedIfFullyRefunded(order.getOrderNo()) > 0;
         if (fullyRefunded) {
             log.info("部分退款完成，订单商品钱已退光 refundNo={}, orderNo={}", refundNo, order.getOrderNo());
+            // 只有真的置成 REFUNDED 才推：部分退款未退光时订单状态没变，
+            // 推一帧"状态没变"的通知只会让前端把同一行重渲染一遍
+            statusNotifier.notify(order.getOrderNo(), order.getUserId(), TradeOrder.STATUS_REFUNDED);
         } else {
             log.info("部分退款完成，订单保持原状态 refundNo={}, orderNo={}, orderStatus={}",
                     refundNo, order.getOrderNo(), order.getStatus());

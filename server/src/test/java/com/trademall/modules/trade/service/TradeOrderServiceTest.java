@@ -23,6 +23,7 @@ import com.trademall.modules.trade.entity.TradeOrder;
 import com.trademall.modules.trade.entity.TradeOrderItem;
 import com.trademall.modules.trade.mapper.TradeOrderItemMapper;
 import com.trademall.modules.trade.mapper.TradeOrderMapper;
+import com.trademall.modules.trade.stream.OrderStatusNotifier;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -79,6 +80,8 @@ class TradeOrderServiceTest {
     private final MqProducer mqProducer = mock(MqProducer.class);
     private final AfterSaleService afterSaleService = mock(AfterSaleService.class);
     private final CouponService couponService = mock(CouponService.class);
+    /** 推送是副作用：这里用替身，只断言「什么时候推、推给谁、推的什么状态」，推送实现本身见 OrderStatusNotifierTest */
+    private final OrderStatusNotifier statusNotifier = mock(OrderStatusNotifier.class);
 
     private TradeOrderService service;
 
@@ -100,7 +103,7 @@ class TradeOrderServiceTest {
     @BeforeEach
     void setUp() {
         service = new TradeOrderService(orderMapper, itemMapper, cartMapper, addressMapper, skuMapper,
-                mqProducer, afterSaleService, couponService);
+                mqProducer, afterSaleService, couponService, statusNotifier);
         ReflectionTestUtils.setField(service, "orderTimeoutSeconds", 1800);
         UserContext.set(new UserContext.LoginUser(USER_ID, "USER", "127.0.0.1"));
     }
@@ -521,14 +524,14 @@ class TradeOrderServiceTest {
     void shipMovesPaidToShipped() {
         switchToMerchant(MERCHANT_ID);
         when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
-        when(orderMapper.shipIfPaid("TR-1")).thenReturn(1);
+        when(orderMapper.shipIfPaid("TR-1", "", "")).thenReturn(1);
 
-        Map<String, Object> result = service.ship("TR-1");
+        Map<String, Object> result = service.ship("TR-1", null, null);
 
         assertEquals(TradeOrder.STATUS_SHIPPED, result.get("status"));
         assertEquals("已发货", result.get("message"));
         assertEquals("TR-1", result.get("orderNo"));
-        verify(orderMapper, times(1)).shipIfPaid("TR-1");
+        verify(orderMapper, times(1)).shipIfPaid("TR-1", "", "");
     }
 
     @Test
@@ -537,11 +540,11 @@ class TradeOrderServiceTest {
         switchToMerchant(OTHER_MERCHANT_ID);
         when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
 
-        BizException error = assertThrows(BizException.class, () -> service.ship("TR-1"));
+        BizException error = assertThrows(BizException.class, () -> service.ship("TR-1", null, null));
 
         assertEquals(403, error.getCode());
         assertEquals("无权操作该订单", error.getMessage());
-        verify(orderMapper, never()).shipIfPaid(anyString());
+        verify(orderMapper, never()).shipIfPaid(anyString(), anyString(), anyString());
     }
 
     @Test
@@ -550,7 +553,7 @@ class TradeOrderServiceTest {
         switchToMerchant(MERCHANT_ID);
         when(orderMapper.selectOne(any())).thenReturn(null);
 
-        BizException error = assertThrows(BizException.class, () -> service.ship("TR-NONE"));
+        BizException error = assertThrows(BizException.class, () -> service.ship("TR-NONE", null, null));
 
         assertEquals(404, error.getCode());
         assertEquals("订单不存在", error.getMessage());
@@ -561,9 +564,9 @@ class TradeOrderServiceTest {
     void shipRejectsNonPaidOrder() {
         switchToMerchant(MERCHANT_ID);
         when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
-        when(orderMapper.shipIfPaid("TR-1")).thenReturn(0);
+        when(orderMapper.shipIfPaid("TR-1", "", "")).thenReturn(0);
 
-        BizException error = assertThrows(BizException.class, () -> service.ship("TR-1"));
+        BizException error = assertThrows(BizException.class, () -> service.ship("TR-1", null, null));
 
         assertEquals("只有已支付未发货的订单可以发货", error.getMessage());
     }
@@ -620,6 +623,133 @@ class TradeOrderServiceTest {
         verify(afterSaleService, times(1)).apply("TR-1", "不想要了");
     }
 
+
+    // ==================== 状态推送：推给谁、推什么、失败路径不推 ====================
+
+    @Test
+    @DisplayName("支付成功后推 PAID 给订单所有者（不是当前登录用户）")
+    void payNotifiesOwnerWithPaidStatus() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.payIfPending(anyString(), anyString())).thenReturn(1);
+
+        service.pay("TR-1");
+
+        verify(statusNotifier, times(1)).notify("TR-1", USER_ID, TradeOrder.STATUS_PAID);
+    }
+
+    @Test
+    @DisplayName("支付失败（条件更新 0 行）不推：状态没变，推一帧出去只会让前端白刷新")
+    void payDoesNotNotifyWhenConditionalUpdateMisses() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.payIfPending(anyString(), anyString())).thenReturn(0);
+
+        assertThrows(BizException.class, () -> service.pay("TR-1"));
+
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("重复支付（幂等返回）不推：库里状态没变")
+    void alreadyPaidDoesNotNotifyAgain() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+
+        service.pay("TR-1");
+
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("取消订单推 CANCELLED；取消被拒（已支付）时不推")
+    void cancelNotifiesOnlyWhenItReallyHappens() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.cancelIfPending("TR-1")).thenReturn(1);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        service.cancel("TR-1");
+        verify(statusNotifier, times(1)).notify("TR-1", USER_ID, TradeOrder.STATUS_CANCELLED);
+
+        reset(statusNotifier);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+        assertThrows(BizException.class, () -> service.cancel("TR-1"));
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("超时关单推 TIMEOUT 给订单所有者（这条链路没有登录用户，收消息的人只能从订单上取）")
+    void timeoutNotifiesOrderOwner() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.timeoutIfPending("TR-1")).thenReturn(1);
+        when(itemMapper.selectList(any())).thenReturn(List.of(item(SKU_A, 2, 1999)));
+
+        service.timeoutOrder("TR-1");
+
+        verify(statusNotifier, times(1)).notify("TR-1", USER_ID, TradeOrder.STATUS_TIMEOUT);
+    }
+
+    @Test
+    @DisplayName("超时关单命中 0 行（订单已支付/已取消）不推：那一单的状态不是这次改的")
+    void timeoutSkipsNotificationWhenNothingChanged() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+        when(orderMapper.timeoutIfPending("TR-1")).thenReturn(0);
+
+        service.timeoutOrder("TR-1");
+
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("发货推 SHIPPED 给买家（当前登录的是商家，推错人等于把订单状态发给无关的人）")
+    void shipNotifiesBuyerNotMerchant() {
+        switchToMerchant(MERCHANT_ID);
+        TradeOrder paid = order(SKU_A, TradeOrder.STATUS_PAID);
+        paid.setUserId(USER_ID);
+        when(orderMapper.selectOne(any())).thenReturn(paid);
+        when(orderMapper.shipIfPaid(eq("TR-1"), anyString(), anyString())).thenReturn(1);
+
+        service.ship("TR-1", "顺丰", "SF123");
+
+        verify(statusNotifier, times(1)).notify("TR-1", USER_ID, TradeOrder.STATUS_SHIPPED);
+    }
+
+    @Test
+    @DisplayName("发货失败（订单不是 PAID）不推")
+    void shipDoesNotNotifyWhenConditionalUpdateMisses() {
+        switchToMerchant(MERCHANT_ID);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PENDING_PAY));
+        when(orderMapper.shipIfPaid(eq("TR-1"), anyString(), anyString())).thenReturn(0);
+
+        assertThrows(BizException.class, () -> service.ship("TR-1", "", ""));
+
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("确认收货推 COMPLETED；未发货时推不出去（条件更新 0 行）")
+    void confirmReceiptNotifiesOnlyOnSuccess() {
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_SHIPPED));
+        when(orderMapper.confirmIfShipped("TR-1")).thenReturn(1);
+
+        service.confirmReceipt("TR-1");
+        verify(statusNotifier, times(1)).notify("TR-1", USER_ID, TradeOrder.STATUS_COMPLETED);
+
+        reset(statusNotifier);
+        when(orderMapper.selectOne(any())).thenReturn(order(SKU_A, TradeOrder.STATUS_PAID));
+        when(orderMapper.confirmIfShipped("TR-1")).thenReturn(0);
+        assertThrows(BizException.class, () -> service.confirmReceipt("TR-1"));
+        verifyNoInteractions(statusNotifier);
+    }
+
+    @Test
+    @DisplayName("下单本身不推：PENDING_PAY 是用户自己刚建的单，他知道状态")
+    void createOrderDoesNotNotify() {
+        when(addressMapper.selectOne(any())).thenReturn(address());
+        when(cartMapper.selectCartLines(USER_ID)).thenReturn(List.of(line(SKU_A, 1, 1999, 1)));
+        when(skuMapper.decreaseStock(anyLong(), anyInt())).thenReturn(1);
+
+        service.createOrder(7L);
+
+        verifyNoInteractions(statusNotifier);
+    }
 
     // ==================== 优惠券：无券路径不变 / 带券路径 ====================
 

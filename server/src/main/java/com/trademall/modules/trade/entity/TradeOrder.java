@@ -117,6 +117,21 @@ public class TradeOrder {
     /** 发货时间（PAID → SHIPPED 的那一次条件 UPDATE 写入） */
     private LocalDateTime shipTime;
 
+    /**
+     * 快递公司：与 {@link #trackingNo} <b>成对</b>存在，两者都是空串表示「自送 / 无需物流」。
+     *
+     * <p>为什么用空串而不是 NULL 表示「没填」：这一对字段的校验规则是「要么都填、要么都不填」，
+     * 若允许 NULL，代码里就要同时处理 NULL 与 '' 两种「空」，校验会从两个分支退化到三个分支，
+     * 而多出来的那个分支没有任何业务含义，只会给漏校验留一个口子。
+     *
+     * <p>为什么快递信息落在订单上、轨迹落在明细表上：一单只发货一次，快递公司+运单号是
+     * <b>这次发货</b>的属性；轨迹是这次发货之后的一串事件，一天可能追加好几条。
+     */
+    private String expressCompany;
+
+    /** 运单号：与 {@link #expressCompany} 成对，见上面的注释 */
+    private String trackingNo;
+
     /** 确认收货（交易完成）时间（SHIPPED → COMPLETED） */
     private LocalDateTime finishTime;
 

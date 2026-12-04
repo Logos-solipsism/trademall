@@ -31,11 +31,20 @@ public interface TradeOrderMapper extends BaseMapper<TradeOrder> {
             + "WHERE order_no = #{orderNo} AND status = 'PENDING_PAY'")
     int timeoutIfPending(@Param("orderNo") String orderNo);
 
-    /** 发货：只允许 PAID → SHIPPED。返回 0 行说明订单不是「已支付未发货」，由调用方抛错 */
+    /**
+     * 发货：只允许 PAID → SHIPPED。返回 0 行说明订单不是「已支付未发货」，由调用方抛错。
+     *
+     * <p>快递公司 / 运单号与状态在<b>同一条 UPDATE</b> 里写入：分开写会出现「状态已经是 SHIPPED、
+     * 快递信息还是空的」的中间态，而买家那一刻正好点进物流页，就会看到「已发货，运单号：无」。
+     * 两者都传空串表示「自送 / 无需物流」，这是合法的一种发货方式，不是漏填。
+     */
     @Update("UPDATE trade_order SET status = 'SHIPPED', ship_time = NOW(), "
+            + "express_company = #{expressCompany}, tracking_no = #{trackingNo}, "
             + "version = version + 1, update_time = NOW() "
             + "WHERE order_no = #{orderNo} AND status = 'PAID'")
-    int shipIfPaid(@Param("orderNo") String orderNo);
+    int shipIfPaid(@Param("orderNo") String orderNo,
+                   @Param("expressCompany") String expressCompany,
+                   @Param("trackingNo") String trackingNo);
 
     /** 确认收货：只允许 SHIPPED → COMPLETED —— 没发货的订单不可能被确认收货 */
     @Update("UPDATE trade_order SET status = 'COMPLETED', finish_time = NOW(), "

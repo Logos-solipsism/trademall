@@ -5,6 +5,8 @@ import com.trademall.common.exception.BizException;
 import com.trademall.common.result.R;
 import com.trademall.modules.activity.service.ActivityService;
 import com.trademall.modules.auth.entity.SysUser;
+import com.trademall.modules.category.entity.ProductCategory;
+import com.trademall.modules.category.service.CategoryService;
 import com.trademall.modules.coupon.service.CouponService;
 import com.trademall.modules.order.service.OrderService;
 import com.trademall.modules.product.service.ProductService;
@@ -39,13 +41,14 @@ public class MerchantController {
     private final OrderService orderService;
     private final SkuService skuService;
     private final CouponService couponService;
+    private final CategoryService categoryService;
 
-    @Operation(summary = "创建商品")
+    @Operation(summary = "创建商品", description = "categoryId 可选；传了就必须是存在且启用的类目")
     @PostMapping("/product")
     public R<Long> createProduct(@RequestBody @Validated ProductRequest request) {
         requireMerchant();
         return R.ok(productService.create(request.title(), request.description(),
-                request.originPrice(), request.coverColor()));
+                request.originPrice(), request.coverColor(), request.categoryId()));
     }
 
     /** 商家接口的角色校验：前端把菜单藏起来只是体验，接口这一层必须自己挡 */
@@ -115,8 +118,9 @@ public class MerchantController {
         return R.ok();
     }
 
+    /** categoryId 可选（null = 未归类）：老前端不传这个字段也必须能建商品 */
     public record ProductRequest(@NotBlank String title, String description,
-                                 @NotNull Integer originPrice, String coverColor) {
+                                 @NotNull Integer originPrice, String coverColor, Long categoryId) {
     }
 
     public record ActivityRequest(@NotNull Long productId, @NotBlank String title,
@@ -132,6 +136,45 @@ public class MerchantController {
 
     /** 三个字段都可为 null：null 表示「这一项不改」，避免商家改价时把库存一并覆盖成 0 */
     public record SkuUpdateRequest(Integer price, Integer stock, Integer status) {
+    }
+
+    @Operation(summary = "全部类目（含停用）", description = "平铺返回：商家后台要能看见自己停用的类目，否则没法把它启用回来")
+    @GetMapping("/category")
+    public R<List<ProductCategory>> categories() {
+        requireMerchant();
+        return R.ok(categoryService.listAll());
+    }
+
+    @Operation(summary = "新增类目", description = "parentId 不传或传 0 = 一级类目；层级由父类目的 level 推得，最多三级")
+    @PostMapping("/category")
+    public R<Long> createCategory(@RequestBody @Validated CategoryRequest request) {
+        requireMerchant();
+        return R.ok(categoryService.create(request.parentId(), request.name(), request.sort()));
+    }
+
+    @Operation(summary = "类目改名", description = "只改名字，不动父子关系与层级")
+    @PutMapping("/category/{id}")
+    public R<Void> renameCategory(@PathVariable Long id, @RequestBody @Validated CategoryRenameRequest request) {
+        requireMerchant();
+        categoryService.rename(id, request.name());
+        return R.ok();
+    }
+
+    @Operation(summary = "类目上下架", description = "只改自己，不级联改子节点；停用父类目时子树已自动不可见")
+    @PutMapping("/category/{id}/status")
+    public R<Void> updateCategoryStatus(@PathVariable Long id, @RequestBody @Validated CategoryStatusRequest request) {
+        requireMerchant();
+        categoryService.updateStatus(id, request.status());
+        return R.ok();
+    }
+
+    public record CategoryRequest(Long parentId, @NotBlank String name, Integer sort) {
+    }
+
+    public record CategoryRenameRequest(@NotBlank String name) {
+    }
+
+    public record CategoryStatusRequest(@NotNull Integer status) {
     }
 
     @Operation(summary = "创建优惠券（满减券）：面额/门槛/有效期/发放总量/每人限领")

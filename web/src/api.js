@@ -366,3 +366,110 @@ export async function refreshCartCount() {
     cartTotalCount.value = 0
   }
 }
+
+/* ---------------- 订单状态推送（SSE over GET） ---------------- */
+
+/**
+ * 订阅订单状态变更：服务端每变一次状态推一帧，onEvent 收到 {type, orderNo, status, ts}。
+ *
+ * **为什么不用 EventSource**（本项目唯一一次「有原生 API 却不用」）：
+ * EventSource 的构造函数只有 URL，**没有任何办法带自定义请求头**；而本项目的鉴权是
+ * `Authorization: Bearer <token>`（见 request() 与后端 AuthInterceptor）。
+ * 把 token 塞进 query 会让令牌写进浏览器历史、代理日志和 Referer；换成 cookie 又要引入 CSRF 面。
+ * 所以只能自己用 fetch 读流 —— 代价是手写解帧（下面复用与 streamChat 同一套 buffer 策略），
+ * 收益是推送与其余接口走完全相同的鉴权方式，不为它开任何后门。
+ * 另一个代价：浏览器原生的断线重连拿不到了，重连由调用方（页面）控制。
+ *
+ * **心跳怎么处理**：服务端每 25 秒推一帧 `:ping` 注释帧防代理掐连接。
+ * 它没有 data: 行，handleOrderFrame 自然跳过 —— 这正是用注释帧而不是 data 帧的原因：
+ * 前端不必为心跳写任何分支。
+ *
+ * @param {{onEvent: (frame:{type:string,orderNo?:string,status?:string,ts?:number})=>void,
+ *          onOpen?: () => void}} handlers
+ * @param {{signal?: AbortSignal}} [options] 离开页面时 abort，服务端那条连接会随之关闭
+ * @returns {Promise<void>} 流正常结束（或被 abort）时 resolve；401 抛错并清登录态
+ */
+export async function streamOrderStatus(handlers, options = {}) {
+  const token = getToken()
+  if (!token) {
+    // 没登录就不去建立长连接：否则后端每次都 401，控制台被刷满，服务端还要多一次拒绝
+    return
+  }
+  const init = {
+    method: 'GET',
+    headers: {
+      Accept: 'text/event-stream',
+      Authorization: 'Bearer ' + token
+    }
+  }
+  if (options.signal) {
+    init.signal = options.signal
+  }
+
+  const res = await fetch(API_BASE + '/order/stream', init)
+
+  // 与 request() 同一套异常语义：401 清登录态并回登录页
+  if (res.status === 401) {
+    clearAuth()
+    if (window.location.hash.indexOf('#/login') !== 0) {
+      window.location.hash = '#/login'
+    }
+    throw makeError('登录已过期，请重新登录', 401)
+  }
+  if (!res.ok) {
+    throw makeError('订单推送连接失败（HTTP ' + res.status + '）', res.status)
+  }
+  if (!res.body) {
+    throw makeError('当前浏览器不支持流式响应', 0)
+  }
+  if (handlers.onOpen) {
+    handlers.onOpen()
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  // 与 streamChat 同一套缓冲策略：fetch 的 chunk 边界与 SSE 的帧边界无关，
+  // 一个 chunk 可能只有半帧，也可能有两帧半；只在凑满空行时才切
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      break
+    }
+    buffer += decoder.decode(value, { stream: true })
+    let sep = buffer.indexOf('\n\n')
+    while (sep >= 0) {
+      handleOrderFrame(buffer.slice(0, sep), handlers)
+      buffer = buffer.slice(sep + 2)
+      sep = buffer.indexOf('\n\n')
+    }
+  }
+  if (buffer.trim()) {
+    handleOrderFrame(buffer, handlers)
+  }
+}
+
+/** 解析一帧订单推送；注释帧（心跳）没有 data: 行，会被自然跳过 */
+function handleOrderFrame(rawFrame, handlers) {
+  const lines = rawFrame.split('\n')
+  for (const line of lines) {
+    if (!line.startsWith('data:')) {
+      continue
+    }
+    const data = line.slice(5).trim()
+    if (!data) {
+      continue
+    }
+    let frame
+    try {
+      frame = JSON.parse(data)
+    } catch (e) {
+      continue
+    }
+    if (handlers.onEvent) {
+      handlers.onEvent(frame)
+    }
+  }
+}
+

@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
-import { request } from '../../api'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { request, streamOrderStatus } from '../../api'
 import { fen2yuan, tradeStatusText, tradeStatusBadge } from '../../utils'
 
 const orders = ref([])
@@ -40,8 +40,65 @@ async function load() {
   }
 }
 
+// 实时推送：页面开着的时候，商家发货 / 退款审批这类"不是我操作"的状态变化不该等用户手动刷新。
+// 连接的生命周期绑定在页面组件上——离开页面就 abort，服务端的 emitter 随之注销，
+// 否则每进一次订单页就多一条不会被回收的长连接。
+const streamAbort = ref(null)
+const liveTip = ref('')
+
+function startOrderStream() {
+  const controller = new AbortController()
+  streamAbort.value = controller
+  streamOrderStatus(
+    {
+      onEvent: function (frame) {
+        if (frame.type === 'connected') {
+          liveTip.value = '状态推送已连接'
+          return
+        }
+        if (frame.type !== 'order_status') {
+          return
+        }
+        applyStatusPush(frame.orderNo, frame.status)
+      }
+    },
+    { signal: controller.signal }
+  ).catch(function () {
+    // 推送断了不影响页面：列表照常能刷新，用户不会因为一条断掉的长连接看到报错
+    liveTip.value = '状态推送已断开，可手动刷新'
+  })
+}
+
+/** 把推送来的状态就地合并进列表，并把该单的明细缓存丢掉（明细里也有状态字段） */
+function applyStatusPush(orderNo, status) {
+  let changed = false
+  const next = orders.value.map(function (order) {
+    if (order.orderNo !== orderNo || order.status === status) {
+      return order
+    }
+    changed = true
+    return { ...order, status: status }
+  })
+  if (!changed) {
+    return
+  }
+  orders.value = next
+  const cache = { ...detailMap.value }
+  delete cache[orderNo]
+  detailMap.value = cache
+  liveTip.value = '订单 ' + orderNo + ' 状态已更新：' + tradeStatusText(status)
+}
+
 onMounted(function () {
   load()
+  startOrderStream()
+})
+
+onUnmounted(function () {
+  if (streamAbort.value) {
+    streamAbort.value.abort()
+    streamAbort.value = null
+  }
 })
 
 async function openDetail(order) {
@@ -220,6 +277,7 @@ function fullAddress(order) {
         <p class="page-sub">
           共 {{ orders.length }} 笔普通订单，其中待支付 {{ pendingCount }} 笔
         </p>
+        <p v-if="liveTip" class="page-sub">{{ liveTip }}</p>
       </div>
       <button class="btn" type="button" :disabled="loading" @click="load">
         {{ loading ? '刷新中…' : '刷新订单' }}
