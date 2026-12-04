@@ -1,10 +1,13 @@
 <script setup>
-import { nextTick, ref } from 'vue'
-import { request } from '../api'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { streamChat, reportImplicitFeedback, IMPLICIT_SIGNAL } from '../api'
 
 /**
- * 会话 id 由前端自己生成并保管：/api/ai/chat 的响应只有回答字符串，不会回传 session_id。
- * Python 侧拿到非空 session_id 就以它做记忆键，所以同一轮对话必须每次带同一个值。
+ * 会话 id：**首轮由前端生成**，之后以服务端在 done 帧里回的为准。
+ *
+ * Python 侧拿到非空 session_id 就以它做记忆键。同步路径（/api/ai/chat）只回回答字符串、
+ * 不带 session_id，所以那边只能前端自持；流式路径的 done 帧会带回服务端实际用的那个，
+ * 以它为准更稳——服务端若做了归一化（例如空串转 uuid），前端跟着走才不会错位。
  */
 function newSessionId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -13,8 +16,225 @@ function newSessionId() {
   return 's-' + Date.now() + '-' + Math.random().toString(16).slice(2)
 }
 
+/* ================= 隐式反馈采集 ================= */
+
+/**
+ * 「快速关闭」的判定阈值：首字到达后 **8 秒**内就离开页面。
+ *
+ * 取值依据（不是拍脑袋）：
+ * 1. 正常阅读下限。中文按 300~400 字/分钟的默读速度，一条导购回答通常 150~400 字，
+ *    读完需要 25~80 秒；即使只扫一眼抓商品名，也要 5 秒以上。8 秒内离开，说明用户
+ *    连「扫一眼」都没做完——答案根本没被消费。
+ * 2. 必须包住首字的视觉确认时间。首字到达后，人眼认出「有字了」约需 0.2~0.5 秒，
+ *    再判断「这答的不是我要的」通常要再花 2~3 秒。阈值低于 5 秒会把「点了发送又手滑
+ *    关掉」这类误操作大量算成负反馈；8 秒把这段噪声留在了阈值之外。
+ * 3. 与其他信号的边界不重叠。中断（信号②）针对「还在生成」，快速关闭针对「已经答完
+ *    但没被读」。生成一条 300 字回答通常 10~20 秒，所以 8 秒既不会把大多数正常生成
+ *    掐进这个桶，也明显短于「读完」的时间。
+ * 4. 宁可漏报不要误报。这个信号要拿去捞问题样本，一旦误报多了，样本池就被
+ *    「手滑关页面」污染，反而查不出真问题——所以取一个偏保守（偏短）的窗口。
+ */
+const QUICK_CLOSE_MS = 8000
+
+/** 信号④判定用的字符级相似度阈值：低于它才算「大段改写」。见 looksLikeBigRewrite 的注释。 */
+const REWRITE_SIMILARITY = 0.55
+
+/**
+ * 当前这一轮对话的采集上下文。**整个模块只有这一份**，因为用户看得见的回答也只有一个。
+ *
+ * 为什么不把它塞进 messages 里：消息是渲染数据，采集是旁路，两者的生命周期不同——
+ * 回答渲染完就定稿了，而「用户 3 秒后关页面」这件事发生在渲染之后。混在一起会让
+ * 响应式对象带着一堆不该被渲染的计时器字段到处跑。
+ */
+let currentTrace = null
+
+function beginTrace() {
+  return {
+    /** 后端 TraceIdFilter 写在响应头上的 id；还没拿到时为空串 */
+    traceId: '',
+    sessionId: sessionId.value,
+    startedAt: Date.now(),
+    /** 首字到达时刻；0 表示一个字都没等到 */
+    firstTokenAt: 0,
+    /** 已生成字数 */
+    chars: 0,
+    /** 流是否已经正常走完（onDone / 流内 error 帧都算） */
+    streamCompleted: false,
+    /** 这轮已经落过账，防止同一轮重复上报 */
+    reported: false,
+    /** 中断时的细分原因 */
+    interruptDetail: '',
+    controller: null
+  }
+}
+
+/**
+ * 发一条信号。ctx 显式传入而不是读全局：被新消息顶掉的那一轮和正在跑的这一轮
+ * 会同时存在，读全局必然把账记错人。
+ *
+ * 埋点自身的任何异常都在这里吞掉——埋点把聊天搞崩是最不该发生的事。
+ */
+function emitSignal(ctx, type, detail, extra) {
+  try {
+    if (ctx && ctx.reported) {
+      return
+    }
+    if (ctx) {
+      ctx.reported = true
+    }
+    const payload = {
+      traceId: (extra && extra.traceId) || (ctx ? ctx.traceId : ''),
+      sessionId: (ctx ? ctx.sessionId : sessionId.value) || sessionId.value,
+      signalType: type,
+      answerChars: ctx ? ctx.chars : 0,
+      elapsedMs: ctx ? Date.now() - ctx.startedAt : 0,
+      firstTokenMs: ctx && ctx.firstTokenAt ? ctx.firstTokenAt - ctx.startedAt : null,
+      detail: detail
+    }
+    if (extra) {
+      Object.keys(extra).forEach(function (k) {
+        if (k !== 'traceId' && extra[k] !== undefined) {
+          payload[k] = extra[k]
+        }
+      })
+    }
+    reportImplicitFeedback(payload)
+  } catch (e) {
+    // 埋点是旁路：这里抛异常只会让聊天崩掉，而那正是最不该发生的事
+  }
+}
+
+/**
+ * 掐断当前这一轮：先把信号记下来，再 abort fetch。
+ *
+ * 顺序不能反：abort 到 catch 之间是异步的，中间用户可能已经发了新消息、换了 session，
+ * 等 catch 里再读上下文就算错账了。
+ */
+function interruptActive(detail) {
+  const ctx = currentTrace
+  if (!ctx || ctx.streamCompleted || ctx.reported) {
+    return
+  }
+  ctx.interruptDetail = detail
+  emitSignal(ctx, IMPLICIT_SIGNAL.INTERRUPTED, detail, null)
+  if (ctx.controller) {
+    ctx.controller.abort()
+  }
+}
+
+/**
+ * 页面被隐藏 / 卸载（关标签页、刷新、路由离开都走这里）。
+ *
+ * ②与③在「关页面」这个动作上会重叠，边界按**这轮回答有没有生成完**划开，一次只报一条：
+ * - 流还没走完 -> ② 中断（detail=page_hide）：用户没等到答案，最可能是太慢；
+ * - 流已经走完、且首字到关页面不足 {@link QUICK_CLOSE_MS} -> ③ 快速关闭：
+ *   答案出得挺快，用户扫完立刻走，说明内容没用。
+ * 两条都发会把「中断率」和「快速关闭率」同时抬高，看板上互相污染，反而看不出问题在哪。
+ */
+function onPageLeave() {
+  const ctx = currentTrace
+  if (!ctx || ctx.reported) {
+    return
+  }
+  if (!ctx.streamCompleted) {
+    ctx.interruptDetail = 'page_hide'
+    interruptActive('page_hide')
+    return
+  }
+  if (ctx.firstTokenAt && Date.now() - ctx.firstTokenAt < QUICK_CLOSE_MS) {
+    emitSignal(ctx, IMPLICIT_SIGNAL.QUICK_CLOSE,
+      'left_' + (Date.now() - ctx.firstTokenAt) + 'ms_after_first_token', null)
+  }
+}
+
+onMounted(function () {
+  window.addEventListener('pagehide', onPageLeave)
+})
+
+onBeforeUnmount(function () {
+  window.removeEventListener('pagehide', onPageLeave)
+  onPageLeave()
+})
+
+/**
+ * 信号④「大段改写」：把 AI 回答复制出来、大改后再发。
+ *
+ * 判据（全部满足才算，宁可漏报）：
+ * 1. 上一条回答**是用户从气泡里复制走的**（copy 事件的选区落在 assistant 气泡内）——
+ *    仅凭「新消息和上一条 AI 回答不像」就下结论，会把「接着问下一个商品」也误判进去；
+ * 2. 新消息和那段被复制的文本**改动很大**（字符级相似度 < 0.55）；
+ * 3. 新消息本身不是个短指令（长度 >= 12），否则「好的」也会因为相似度低被判成大改。
+ *
+ * 相似度用字符二元组的 Dice 系数而不是最小编辑距离：后者 O(n*m)，2000 字的回答要算
+ * 几百万次，在发送前同步跑会卡住输入框；Dice 是 O(n)，代价可以忽略，且对「改了几个词」
+ * 这种局部改动不敏感——正是我们想忽略的那类改动。
+ */
+let lastCopiedText = ''
+
+function looksLikeBigRewrite(source, next) {
+  if (!source || !next) {
+    return false
+  }
+  const a = source.replace(/\s+/g, '')
+  const b = next.replace(/\s+/g, '')
+  if (a.length < 40 || b.length < 12) {
+    // 源太短谈不上「大段」；新消息太短更像一句指令而不是改写
+    return false
+  }
+  return diceSimilarity(a, b) < REWRITE_SIMILARITY
+}
+
+/** 字符二元组的 Dice 系数：0 = 完全不同，1 = 一字不差。O(n)，不阻塞输入。 */
+function diceSimilarity(a, b) {
+  if (a === b) {
+    return 1
+  }
+  if (a.length < 2 || b.length < 2) {
+    return 0
+  }
+  const grams = new Map()
+  for (let i = 0; i < a.length - 1; i++) {
+    const g = a.slice(i, i + 2)
+    grams.set(g, (grams.get(g) || 0) + 1)
+  }
+  let hit = 0
+  for (let i = 0; i < b.length - 1; i++) {
+    const g = b.slice(i, i + 2)
+    const left = grams.get(g)
+    if (left) {
+      hit += 1
+      grams.set(g, left - 1)
+    }
+  }
+  return (2 * hit) / (a.length - 1 + b.length - 1)
+}
+
+/** 记录「用户从哪段回答里复制了内容」：只有落在 assistant 气泡内的选区才作数。 */
+function onCopy() {
+  try {
+    const sel = window.getSelection && window.getSelection()
+    if (!sel || sel.isCollapsed) {
+      return
+    }
+    const text = String(sel.toString() || '').trim()
+    if (!text) {
+      return
+    }
+    const node = sel.anchorNode
+    const el = node && (node.nodeType === 1 ? node : node.parentElement)
+    const bubble = el && el.closest ? el.closest('.ac-bubble-bot') : null
+    if (bubble) {
+      lastCopiedText = text
+    }
+  } catch (e) {
+    // 选区 API 在部分浏览器 / 隐私模式下会抛，忽略即可
+  }
+}
+
+/* ================= 页面状态 ================= */
+
 const sessionId = ref(newSessionId())
-// { id, role: 'user' | 'assistant', text, time }
+// { id, role: 'user' | 'assistant', text, time, streaming?, regenFrom?, traceId? }
 const messages = ref([])
 const draft = ref('')
 const sending = ref(false)
@@ -38,46 +258,198 @@ async function scrollToBottom() {
   }
 }
 
-function pushMessage(role, text) {
+function pushMessage(role, text, extra) {
   seq += 1
-  messages.value.push({ id: seq, role: role, text: text, time: nowText() })
+  const msg = { id: seq, role: role, text: text, time: nowText() }
+  if (extra) {
+    Object.keys(extra).forEach(function (k) {
+      msg[k] = extra[k]
+    })
+  }
+  messages.value.push(msg)
   scrollToBottom()
+  return msg
 }
 
-async function send() {
+/** 按 id 找消息：流式回调里不能依赖下标，重新生成会动数组 */
+function findMessage(id) {
+  return messages.value.find(function (x) {
+    return x.id === id
+  })
+}
+
+/**
+ * 发一轮对话。
+ *
+ * @param {string} text 要发送的文本
+ * @param {{regenFrom?: object}|null} [opts] regenFrom 非空表示对该条提问「重新生成」
+ */
+async function send(text, opts) {
+  const options = opts || {}
+  const content = String(text || '').trim()
+  if (!content) {
+    return
+  }
+  if (sending.value) {
+    // 上一轮还在生成，用户又发了新消息：这就是信号②里「发新消息打断」最真实的形态。
+    // 先给上一轮一个明确的结局（记信号 + abort），否则它会一直挂到超时。
+    interruptActive('superseded_by_new_message')
+  }
+
+  error.value = ''
+  let promptMessage
+  if (options.regenFrom) {
+    // 重新生成：就地替换那对消息，而不是再叠一条——同一条提问在历史里出现两次，
+    // 后端记忆和用户的阅读都会被搅乱。
+    promptMessage = options.regenFrom.prompt
+    const idx = messages.value.indexOf(promptMessage)
+    if (idx >= 0) {
+      messages.value.splice(idx + 1)
+    }
+  } else {
+    promptMessage = pushMessage('user', content)
+    if (lastCopiedText && looksLikeBigRewrite(lastCopiedText, content)) {
+      // ④ 最强负反馈：方向对了但内容不对，所以用户拿 AI 的稿子改了一遍再发
+      emitSignal(null, IMPLICIT_SIGNAL.REWRITE, 'copy_then_rewrite', {
+        answerChars: lastCopiedText.length,
+        traceId: promptMessage.traceId || ''
+      })
+    }
+    lastCopiedText = ''
+  }
+
+  // 先插一条空的 assistant 消息，之后每来一段 delta 就追加到它的 text 上。
+  // 这样用户看到的是「一个字一个字冒出来」，而不是等全部生成完再整段出现。
+  const bot = pushMessage('assistant', '', { streaming: true, regenFrom: promptMessage.id })
+
+  // 本轮的采集上下文：每次请求一份，互不串味
+  const ctx = beginTrace()
+  currentTrace = ctx
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  ctx.controller = controller
+
+  sending.value = true
+  // 记录是否已经收到过内容：收到过就说明这句回答是有效的，error 帧只追加提示、不覆盖正文
+  let received = false
+
+  function append(delta) {
+    const m = findMessage(bot.id)
+    if (m) {
+      if (!ctx.firstTokenAt) {
+        // 首字时刻是信号③的基准，也是「太慢」和「答得不好」的分界线，必须在这里打点
+        ctx.firstTokenAt = Date.now()
+      }
+      m.text += delta
+      ctx.chars += delta.length
+      received = true
+      scrollToBottom()
+    }
+  }
+
+  function finish(note) {
+    const m = findMessage(bot.id)
+    if (m) {
+      m.streaming = false
+      if (note) {
+        m.text += (m.text ? '\n\n' : '') + note
+      }
+      if (!m.text.trim()) {
+        m.text = '助手暂时不可用，请稍后再试。'
+      }
+    }
+  }
+
+  try {
+    await streamChat(content, sessionId.value, {
+      onStart: function (traceId) {
+        // 后端在响应头里回 traceId：它是这条信号能和 Java / Python 日志对上的唯一键
+        ctx.traceId = traceId
+        promptMessage.traceId = traceId
+      },
+      onDelta: append,
+      onDone: function (sid) {
+        // 服务端实际用的 session_id 优先：后续轮次必须带同一个值，否则历史接不上
+        if (sid) {
+          sessionId.value = sid
+        }
+        finish('')
+        // 只标「流走完了」，不标「这轮结束了」——用户可能接着在 8 秒内关页面，
+        // 那正是信号③要抓的瞬间。
+        ctx.streamCompleted = true
+      },
+      onError: function (msg) {
+        // 流内报错：已经收到的部分保留，只在末尾补一句提示。
+        // 这与 request() 抛异常的处理不同——那时还没有任何内容，弹报错框才合理。
+        finish(received ? '（回答中断：' + msg + '）' : msg)
+        // 服务端已经判定失败，用户没「打断」什么，不记中断信号
+        ctx.streamCompleted = true
+      }
+    }, controller ? { signal: controller.signal } : {})
+  } catch (e) {
+    const aborted = !!(e && (e.name === 'AbortError' || e.name === 'TimeoutError'))
+    if (aborted) {
+      // 主动中断不是错误：不弹红条。已经吐出来的字保留；一个字都没有就给一句实话，
+      // 而不是复用「助手暂时不可用」——那会把用户自己按的停止说成后端故障。
+      // 「被新消息顶掉」不补提示：用户已经用下一条消息表达了他的判断，再插一句只是噪音。
+      const superseded = ctx.interruptDetail === 'superseded_by_new_message'
+      finish(received || superseded ? '' : '（已停止生成）')
+      // 信号已在 interruptActive 里落账；这里再调一次是为了覆盖「浏览器自己 abort」
+      // （例如页面卸载）这条没有经过 interruptActive 的路径。
+      interruptActive('aborted')
+    } else {
+      // 走到这里才是真异常：429 限流、网络断开、401 等。必须显式提示，不能吞成普通回答。
+      finish('')
+      ctx.streamCompleted = true
+      error.value = e.message
+    }
+    scrollToBottom()
+  } finally {
+    // 只有「当前这一轮」才有资格收尾：被新消息顶掉的那一轮也会走到 finally，
+    // 若在这里无条件复位 sending，刚发出去的新一轮会被顺手标成「没在发」。
+    if (currentTrace === ctx) {
+      sending.value = false
+    }
+  }
+}
+
+/** 输入框发送入口（Enter / 按钮） */
+function sendDraft() {
+  const text = draft.value
+  draft.value = ''
+  send(text, null)
+}
+
+/** 信号①：对同一条回答点「重新生成」——上一次那条回答等于白答了。 */
+function regenerate(botMessage) {
   if (sending.value) {
     return
   }
-  const text = draft.value.trim()
-  if (!text) {
+  const prompt = messages.value.find(function (x) {
+    return x.id === botMessage.regenFrom
+  })
+  if (!prompt) {
     return
   }
-  error.value = ''
-  draft.value = ''
-  pushMessage('user', text)
-  sending.value = true
-  try {
-    const answer = await request('/ai/chat', {
-      method: 'POST',
-      body: { message: text, sessionId: sessionId.value }
-    })
-    // 降级文案（「助手暂时不可用，请稍后再试。」）也是 code=0 的正常回答，按普通消息渲染，
-    // 不弹错误 —— 用户看到的应当是一条能读的回复，不是一个报错框。
-    pushMessage('assistant', answer === null || answer === undefined || answer === '' ? '助手暂时不可用，请稍后再试。' : String(answer))
-  } catch (e) {
-    // 走到这里才是真异常：429 限流、网络断开、401 等。必须显式提示，不能吞成一条普通回答。
-    error.value = e.message
-    scrollToBottom()
-  } finally {
-    sending.value = false
-  }
+  emitSignal(null, IMPLICIT_SIGNAL.REGENERATED, 'regenerate_click', {
+    answerChars: String(botMessage.text || '').length,
+    traceId: prompt.traceId || ''
+  })
+  send(prompt.text, { regenFrom: { prompt: prompt } })
+}
+
+/** 信号②之一：用户点「停止」，主动掐断生成。 */
+function stopGenerating() {
+  interruptActive('user_stop')
 }
 
 function clearChat() {
+  interruptActive('cleared')
+  currentTrace = null
   messages.value = []
   seq = 0
   draft.value = ''
   error.value = ''
+  lastCopiedText = ''
   // 换一个新会话 id：后端上一段历史自然就接不上了，不需要调任何清理接口（后端也没有）
   sessionId.value = newSessionId()
 }
@@ -94,7 +466,7 @@ function clearChat() {
     </div>
 
     <div class="card ac-card">
-      <div ref="listEl" class="ac-list">
+      <div ref="listEl" class="ac-list" @copy="onCopy">
         <div v-if="messages.length === 0" class="empty">
           <span class="empty-icon">🛍️</span>
           说一句你想买什么，比如「推荐一双跑步鞋」
@@ -107,16 +479,23 @@ function clearChat() {
           :class="m.role === 'user' ? 'ac-line-user' : 'ac-line-bot'"
         >
           <div class="ac-bubble" :class="m.role === 'user' ? 'ac-bubble-user' : 'ac-bubble-bot'">
-            {{ m.text }}
+            {{ m.text }}<span v-if="m.streaming" class="ac-caret">▍</span>
             <span class="ac-time">{{ m.time }}</span>
           </div>
+          <button
+            v-if="m.role === 'assistant' && !m.streaming && m.regenFrom"
+            class="ac-regen"
+            type="button"
+            :disabled="sending"
+            title="这条回答不满意？让 AI 重新答一次"
+            @click="regenerate(m)"
+          >
+            重新生成
+          </button>
         </div>
 
-        <div v-if="sending" class="ac-line ac-line-bot">
-          <div class="ac-bubble ac-bubble-bot ac-typing">
-            <span class="spinner spinner-dark"></span> 正在思考…
-          </div>
-        </div>
+        <!-- 不再有「正在思考…」占位：assistant 气泡从第一条 delta 就开始渲染，
+             首字到达前它是空的（带一个光标），不会出现「先转圈再突然出字」的跳变 -->
       </div>
 
       <div class="ac-foot">
@@ -128,15 +507,25 @@ function clearChat() {
             rows="2"
             maxlength="2000"
             placeholder="说说你想要什么商品…（Enter 发送，Shift + Enter 换行）"
-            @keydown.enter.exact.prevent="send"
+            @keydown.enter.exact.prevent="sendDraft"
           ></textarea>
           <button
+            v-if="sending"
+            class="btn ac-send ac-stop"
+            type="button"
+            title="停止生成"
+            @click="stopGenerating"
+          >
+            停止
+          </button>
+          <button
+            v-else
             class="btn btn-primary ac-send"
             type="button"
-            :disabled="sending || draft.trim().length === 0"
-            @click="send"
+            :disabled="draft.trim().length === 0"
+            @click="sendDraft"
           >
-            {{ sending ? '发送中…' : '发送' }}
+            发送
           </button>
         </div>
         <p class="fs-13 text-3 mt-8">单条最多 2000 字，每分钟最多 10 次提问</p>

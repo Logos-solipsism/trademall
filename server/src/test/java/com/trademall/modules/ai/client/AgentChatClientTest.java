@@ -1,6 +1,6 @@
 package com.trademall.modules.ai.client;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.trademall.modules.ai.auth.InternalTicketSigner;

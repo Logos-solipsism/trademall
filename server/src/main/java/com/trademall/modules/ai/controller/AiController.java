@@ -10,6 +10,7 @@ import com.trademall.modules.ai.client.AgentChatResponse;
 import com.trademall.modules.ai.client.AgentSearchClient;
 import com.trademall.modules.ai.client.AgentSearchCommand;
 import com.trademall.modules.ai.client.AgentSearchResponse;
+import com.trademall.monitor.MetricsNames;
 import com.trademall.monitor.metrics.AiMetrics;
 import io.micrometer.core.instrument.Timer;
 import jakarta.validation.Valid;
@@ -24,8 +25,12 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import org.springframework.http.MediaType;
 
 /**
  * 浏览器侧 AI 对话入口。
@@ -67,20 +72,32 @@ public class AiController {
     public R<String> chat(@Valid @RequestBody ChatRequest request) {
         Long userId = UserContext.userId();
         String traceId = MDC.get(TraceUtil.MDC_KEY);
+        // 总耗时与转发耗时各用一个 Sample：Sample 只能 stop 一次，两次 stop 就是两个样本，
+        // 而它们同源（同一个 Micrometer Clock），所以差值（本层开销）有确定含义。
         Timer.Sample sample = aiMetrics.start();
+        // 起点必须在 start() 之后取：start() 内部也要读一次时钟，若把起点放在它之前，
+        // 那段 [startedNanos, sample.start] 就被算进 overhead、却不被算进 total，
+        // 于是「转发 + 开销 <= 总耗时」这条恒等式只在高负载下才偶然成立。
+        // 放在 start() 之后，两者共用同一个起点区间，分解结果恒等。
+        long startedNanos = System.nanoTime();
+        Timer.Sample forward = aiMetrics.startForward();
         try {
             AgentChatResponse response = agentChatClient.chat(
                     new AgentChatCommand(userId, request.sessionId(), request.message(), traceId));
             String answer = response == null ? null : response.answer();
             if (answer == null || answer.isBlank()) {
+                aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
                 aiMetrics.recordFailure(sample);
                 return R.ok(FALLBACK_ANSWER);
             }
+            // 停止信号只跟"下游往返"这一段绑定：token/工具名只是对返回体的解读，不属于转发
+            aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_SUCCESS);
             aiMetrics.recordTokens(response.tokenInput(), response.tokenOutput(), response.tokenTotal());
             aiMetrics.recordToolCalls(toolNames(response.toolCalls()));
             aiMetrics.recordSuccess(sample);
             return R.ok(answer);
         } catch (Exception e) {
+            aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
             aiMetrics.recordFailure(sample);
             // 不回 500、不回栈：对外只暴露一句文案，细节进日志（带 traceId 才能和 Python 侧日志对上）
             log.error("AI 对话转发失败 traceId={}, userId={}, cause={}", traceId, userId, e.getMessage());
@@ -88,6 +105,93 @@ public class AiController {
         }
     }
 
+
+    /**
+     * 流式对话：<b>浏览器 &lt;- SSE &lt;- 本控制器 &lt;- SSE &lt;- Python</b>。
+     *
+     * <p>为什么单独开一个端点而不是给 {@code /chat} 加参数：两条路径的<b>响应形状</b>不同
+     * （一个是 JSON 信封，一个是 SSE 事件流），一个方法只能有一个 produces。分成两个端点后，
+     * 老的 {@code /chat} 契约<b>一个字节都没变</b>，前端可以选择性升级。
+     *
+     * <p><b>为什么用 SseEmitter 而不是直接返回 Flux</b>：项目其余部分是同步 MVC，
+     * 为一条链路引 WebFlux 要换线程模型。SseEmitter 是 MVC 自带的流式出口，够用且不引入新依赖。
+     *
+     * <p><b>线程模型</b>：下游读是阻塞 IO（HttpURLConnection），所以放到单独的线程里跑，
+     * 不能让 Tomcat 的请求线程去等——那样和同步路径没区别，只是换了个返回类型。
+     *
+     * <p><b>降级</b>：与同步路径同一口径——失败也<b>不</b>返回错误码，而是推一条
+     * {@code error} 事件再结束，前端已经收到的字不会消失。
+     */
+    @SlidingWindowLimit(key = "ai_chat", windowSeconds = 60, maxRequests = 10,
+            dimension = SlidingWindowLimit.Dimension.USER, message = "提问太快啦，休息一下再问")
+    @PostMapping("/chat/stream")
+    public SseEmitter chatStream(@Valid @RequestBody ChatRequest request) {
+        Long userId = UserContext.userId();
+        String traceId = MDC.get(TraceUtil.MDC_KEY);
+        // 0L = 不设整体超时：流式下由「分片空闲超时」界定（见 AgentChatClient#chatStream），
+        // 设一个整体超时会把长答案中途掐断。
+        SseEmitter emitter = new SseEmitter(0L);
+        // 与同步路径同口径：总耗时 + 转发耗时各一个 Sample，起点都在这里。
+        Timer.Sample sample = aiMetrics.start();
+        // 起点必须在 start() 之后取：start() 内部也要读一次时钟，若把起点放在它之前，
+        // 那段 [startedNanos, sample.start] 就被算进 overhead、却不被算进 total，
+        // 于是「转发 + 开销 <= 总耗时」这条恒等式只在高负载下才偶然成立。
+        // 放在 start() 之后，两者共用同一个起点区间，分解结果恒等。
+        long startedNanos = System.nanoTime();
+        Timer.Sample forward = aiMetrics.startForward();
+
+        // 单线程跑阻塞读：不能让 Tomcat 请求线程在这儿等，否则流式只是换了个返回类型。
+        Thread worker = new Thread(() -> {
+            try {
+                agentChatClient.chatStream(
+                        new AgentChatCommand(userId, request.sessionId(), request.message(), traceId),
+                        text -> send(emitter, "delta", Map.of("text", text)),
+                        response -> {
+                            // 流式的"转发耗时"止于 done 帧：它证明回答完整且下游已收口，
+                            // 与同步路径"chat() 返回"是同义的边界。
+                            aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_SUCCESS);
+                            // 埋点口径与同步路径一致：token 与工具调用都要记，
+                            // 否则监控上"流式用了多少 token / 调了几次工具"没有答案。
+                            if (response != null) {
+                                aiMetrics.recordTokens(response.tokenInput(), response.tokenOutput(), response.tokenTotal());
+                                aiMetrics.recordToolCalls(toolNames(response.toolCalls()));
+                            }
+                            Map<String, Object> done = new LinkedHashMap<>();
+                            if (response != null && response.sessionId() != null) {
+                                done.put("session_id", response.sessionId());
+                            }
+                            send(emitter, "done", done);
+                            aiMetrics.recordSuccess(sample);
+                            emitter.complete();
+                        });
+            } catch (Exception e) {
+                aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
+                aiMetrics.recordFailure(sample);
+                // 与同步路径同口径：细节进日志，对外只给一句可读文案
+                log.error("AI 流式对话失败 traceId={}, userId={}, cause={}", traceId, userId, e.getMessage());
+                send(emitter, "error", Map.of("message", FALLBACK_ANSWER));
+                emitter.complete();
+            }
+        }, "ai-chat-stream-" + userId);
+        worker.setDaemon(true);
+        // 客户端断开（关页面 / 点停止）时让读线程也尽快退出，而不是继续往死连接里写
+        emitter.onCompletion(worker::interrupt);
+        emitter.onTimeout(worker::interrupt);
+        worker.start();
+        return emitter;
+    }
+
+    /** 往 SseEmitter 推一帧；客户端已断开时 send 会抛，这里吞掉并让调用方结束。 */
+    private void send(SseEmitter emitter, String type, Map<String, Object> data) {
+        try {
+            Map<String, Object> frame = new LinkedHashMap<>();
+            frame.put("type", type);
+            frame.putAll(data);
+            emitter.send(SseEmitter.event().data(frame, MediaType.APPLICATION_JSON));
+        } catch (Exception ignored) {
+            // 断开是正常场景（用户关页面），不是错误：不记 error、不重试
+        }
+    }
     /**
      * 商品搜索：浏览器 -> 本控制器 -> Python {@code /search}（目录查询 + 内存打分）。
      *
@@ -104,17 +208,26 @@ public class AiController {
         Long userId = UserContext.userId();
         String traceId = MDC.get(TraceUtil.MDC_KEY);
         Timer.Sample sample = aiMetrics.start();
+        // 起点必须在 start() 之后取：start() 内部也要读一次时钟，若把起点放在它之前，
+        // 那段 [startedNanos, sample.start] 就被算进 overhead、却不被算进 total，
+        // 于是「转发 + 开销 <= 总耗时」这条恒等式只在高负载下才偶然成立。
+        // 放在 start() 之后，两者共用同一个起点区间，分解结果恒等。
+        long startedNanos = System.nanoTime();
+        Timer.Sample forward = aiMetrics.startForward();
         try {
             AgentSearchResponse response = agentSearchClient.search(new AgentSearchCommand(
                     userId, request.query(), request.topK() == null ? DEFAULT_TOP_K : request.topK(), traceId));
             if (response == null || response.hits() == null) {
+                aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
                 aiMetrics.recordFailure(sample);
                 log.error("AI 搜索结果为空 traceId={}, userId={}, query={}", traceId, userId, request.query());
                 return R.fail(503, SEARCH_FALLBACK_MESSAGE);
             }
+            aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_SUCCESS);
             aiMetrics.recordSuccess(sample);
             return R.ok(response.hits());
         } catch (Exception e) {
+            aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
             aiMetrics.recordFailure(sample);
             // 不回 500、不回栈：对外只暴露一句文案，细节进日志（带 traceId 才能和 Python 侧日志对上）
             log.error("AI 搜索转发失败 traceId={}, userId={}, query={}, cause={}",

@@ -1,22 +1,27 @@
 package com.trademall.modules.ai.client;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.trademall.modules.ai.auth.InternalTicketSigner;
 import com.trademall.modules.ai.client.AgentChatResponse.ToolCall;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.web.client.ClientHttpRequestFactories;
-import org.springframework.boot.web.client.ClientHttpRequestFactorySettings;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * 与 Python Agent 服务（tradepilot）对话的<b>唯一</b>出网处。
@@ -48,6 +53,16 @@ public class AgentChatClient {
 
     private final RestClient restClient;
 
+    /**
+     * 流式调用要自己开 HttpURLConnection（<b>RestClient 是同步取全量</b>，
+     * 它会一直读到响应结束才返回，拿不到"边收边给"的效果）。所以单独存一份 baseUrl 与超时。
+     */
+    private final String baseUrl;
+
+    private final int connectTimeoutMillis;
+
+    private final int readTimeoutMillis;
+
     public AgentChatClient(InternalTicketSigner ticketSigner,
                            ObjectMapper objectMapper,
                            @Value("${trademall.ai.base-url:http://127.0.0.1:8010}") String baseUrl,
@@ -55,12 +70,19 @@ public class AgentChatClient {
                            @Value("${trademall.ai.read-timeout-millis:45000}") int readTimeoutMillis) {
         this.ticketSigner = ticketSigner;
         this.objectMapper = objectMapper;
-        ClientHttpRequestFactorySettings settings = ClientHttpRequestFactorySettings.DEFAULTS
-                .withConnectTimeout(Duration.ofMillis(connectTimeoutMillis))
-                .withReadTimeout(Duration.ofMillis(readTimeoutMillis));
+        this.baseUrl = baseUrl;
+        this.connectTimeoutMillis = connectTimeoutMillis;
+        this.readTimeoutMillis = readTimeoutMillis;
+        // Boot 4 删掉了 org.springframework.boot.web.client（含 ClientHttpRequestFactories/Settings）。
+        // 替代品 ClientHttpRequestFactoryBuilder 在 spring-boot-http-client 模块里，本项目没引那个模块，
+        // 故直接构造 SimpleClientHttpRequestFactory —— 这正是 Boot 3.5 下 detectBuilder() 探测不到
+        // HttpComponents/Jetty/Reactor 时回退到的那同一个工厂，超时语义不变。
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(Duration.ofMillis(connectTimeoutMillis));
+        requestFactory.setReadTimeout(Duration.ofMillis(readTimeoutMillis));
         this.restClient = RestClient.builder()
                 .baseUrl(baseUrl)
-                .requestFactory(ClientHttpRequestFactories.get(settings))
+                .requestFactory(requestFactory)
                 .build();
     }
 
@@ -81,6 +103,133 @@ public class AgentChatClient {
         return parse(body);
     }
 
+
+    /**
+     * 流式对话：把 Python 侧 SSE 里的 delta 逐块交给 onDelta，done 时把 sessionId 交给 onDone。
+     *
+     * <p><b>为什么不用 RestClient</b>：RestClient 是同步取全量——它会一直读到响应结束才返回，
+     * 拿不到「边收边给」。所以这里自己开 {@link HttpURLConnection}，按行读 {@code data:} 帧。
+     *
+     * <p><b>为什么不用 WebClient</b>：为了一条链路引 spring-webflux（含 reactor-netty）整套依赖，
+     * 而这个项目其余部分全是同步 MVC。多一套线程模型带来的运维成本，远大于「少写 40 行 IO」。
+     *
+     * <p><b>回调式而不是返回 Iterable</b>：调用方是 {@code SseEmitter}，它本来就是推一个算一个；
+     * 返回一个列表会让「流式」在 Java 这一层退化成「攒完再发」，白做。
+     *
+     * <p><b>超时语义与同步路径不同</b>：同步路径的 read-timeout 是「整个响应 45s」；
+     * 流式下每一次 read 都受 connect/read timeout 约束，等于「分片空闲超时」——
+     * 只要上游还在吐字就不会超时，这才是流式该有的超时语义。
+     *
+     * @param onDelta 收到一段增量文本时调用（可能多次）
+     * @param onDone  正常结束时调用，带上 session_id
+     * @throws IllegalStateException 连接失败、非 2xx、或帧里带 error
+     */
+    public void chatStream(AgentChatCommand command, Consumer<String> onDelta, Consumer<AgentChatResponse> onDone) {
+        String ticket = ticketSigner.sign(command.userId());
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) URI.create(baseUrl + CHAT_PATH).toURL().openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(connectTimeoutMillis);
+            conn.setReadTimeout(readTimeoutMillis);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty(TICKET_HEADER, ticket);
+
+            Map<String, Object> payload = requestBody(command);
+            payload.put("stream", true);
+            byte[] bytes = objectMapper.writeValueAsBytes(payload);
+            conn.getOutputStream().write(bytes);
+
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                // 非 2xx 时 Python 回的是 JSON 信封，不是 SSE；读出来交给上层统一降级
+                throw new IllegalStateException("Agent 服务流式返回 HTTP " + status + describeBody(conn));
+            }
+
+            String sessionId = null;
+            JsonNode doneFrame = null;
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (!line.startsWith("data:")) {
+                        continue;
+                    }
+                    String data = line.substring("data:".length()).trim();
+                    if (data.isEmpty()) {
+                        continue;
+                    }
+                    JsonNode frame = objectMapper.readTree(data);
+                    String type = frame.path("type").asString("");
+                    if ("delta".equals(type)) {
+                        String text = frame.path("text").asString("");
+                        if (!text.isEmpty()) {
+                            onDelta.accept(text);
+                        }
+                    } else if ("done".equals(type)) {
+                        doneFrame = frame;
+                        sessionId = frame.path("session_id").asString(null);
+                        break;
+                    } else if ("error".equals(type)) {
+                        // Python 侧在流里报错：抛出去让上层统一降级，不要静默结束
+                        throw new IllegalStateException(
+                                "Agent 服务流式失败: " + frame.path("message").asString(""));
+                    }
+                }
+            }
+            // done 帧是唯一能证明「回答完整 + 会话已落盘」的信号：Python 侧的 done 是在
+            // store.append 之后才吐的。没有它，说明连接在流中途断了（对端正常关闭也是一种断法，
+            // JDK 不会报错，readLine 只是返回 null）。
+            //
+            // 为什么必须在这里拦而不是让上层判断：AiController 收到 onDone 就会
+            // recordSuccess + 推 done 事件，半截回答会被当成成功上报，把成功率与耗时指标污染，
+            // 也正好抵消 Python 侧把 done 放在 append 之后的用意。
+            if (doneFrame == null) {
+                throw new IllegalStateException("Agent 服务流式响应未以 done 帧结束，连接可能已中断");
+            }
+            // 把 done 帧里的 tool_calls 与 usage 一并交给调用方：
+            // 流式路径与同步路径的埋点口径必须一致，否则监控上看不出流式用了多少 token。
+            onDone.accept(toChatResponse(sessionId, doneFrame));
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("Agent 服务流式调用失败: " + e.getMessage(), e);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /** 从 done 帧组装出与同步路径同形的响应对象，供埋点使用。 */
+    private AgentChatResponse toChatResponse(String sessionId, JsonNode doneFrame) {
+        if (doneFrame == null) {
+            return new AgentChatResponse(null, sessionId, List.of(), null, null, null);
+        }
+        JsonNode usage = doneFrame.path("usage");
+        return new AgentChatResponse(
+                null,
+                sessionId,
+                toolCalls(doneFrame.path("tool_calls")),
+                usage.path("input").isNumber() ? usage.path("input").asInt() : null,
+                usage.path("output").isNumber() ? usage.path("output").asInt() : null,
+                usage.path("total").isNumber() ? usage.path("total").asInt() : null);
+    }
+
+    /** 读非 2xx 响应体（最多取一小段），用于错误文案；读不出来就返回空串。 */
+    private String describeBody(HttpURLConnection conn) {
+        try (var err = conn.getErrorStream()) {
+            if (err == null) {
+                return "";
+            }
+            String text = new String(err.readNBytes(512), StandardCharsets.UTF_8);
+            return text.isBlank() ? "" : ", body=" + text;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
     public boolean healthy() {
         try {
             String body = restClient.get().uri(HEALTH_PATH).retrieve().body(String.class);
@@ -112,7 +261,7 @@ public class AgentChatClient {
         }
         int code = root.path("code").asInt(0);
         if (code != 0) {
-            String message = root.path("message").asText("");
+            String message = root.path("message").asString("");
             throw new IllegalStateException("Agent 服务返回失败 code=" + code + ", message=" + message);
         }
         JsonNode data = root.path("data");
@@ -121,8 +270,8 @@ public class AgentChatClient {
         }
         JsonNode usage = data.path("usage");
         return new AgentChatResponse(
-                data.path("answer").isMissingNode() ? null : data.path("answer").asText(null),
-                data.path("session_id").isMissingNode() ? null : data.path("session_id").asText(null),
+                data.path("answer").isMissingNode() ? null : data.path("answer").asString(null),
+                data.path("session_id").isMissingNode() ? null : data.path("session_id").asString(null),
                 toolCalls(data.path("tool_calls")),
                 usage.path("input").isNumber() ? usage.path("input").asInt() : null,
                 usage.path("output").isNumber() ? usage.path("output").asInt() : null,
@@ -137,8 +286,8 @@ public class AgentChatClient {
         for (JsonNode item : node) {
             String arguments = item.path("arguments").isMissingNode() || item.path("arguments").isNull()
                     ? null
-                    : item.path("arguments").isTextual() ? item.path("arguments").asText() : item.path("arguments").toString();
-            calls.add(new ToolCall(item.path("name").asText(null), arguments));
+                    : item.path("arguments").isString() ? item.path("arguments").asString() : item.path("arguments").toString();
+            calls.add(new ToolCall(item.path("name").asString(null), arguments));
         }
         return calls;
     }
@@ -153,7 +302,7 @@ public class AgentChatClient {
                 JsonNode code = root == null ? null : root.path("code");
                 JsonNode message = root == null ? null : root.path("message");
                 if (code != null && code.isNumber()) {
-                    String text = message == null || message.isMissingNode() ? "" : message.asText("");
+                    String text = message == null || message.isMissingNode() ? "" : message.asString("");
                     return "Agent 服务返回 HTTP " + status + ", code=" + code.asInt() + ", message=" + text;
                 }
             } catch (Exception ignored) {

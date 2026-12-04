@@ -1,8 +1,8 @@
 # trademall —— 全链路电商交易平台
 
-![CI](https://github.com/Logos-solipsism/trademall/actions/workflows/ci.yml/badge.svg) ![Java](https://img.shields.io/badge/Java-17-007396) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.2.5-6DB33F) ![Vue](https://img.shields.io/badge/Vue-3-42B883) ![License](https://img.shields.io/badge/license-MIT-green)
+![CI](https://github.com/Logos-solipsism/trademall/actions/workflows/ci.yml/badge.svg) ![Java](https://img.shields.io/badge/Java-17-007396) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.2.0-6DB33F) ![Vue](https://img.shields.io/badge/Vue-3-42B883) ![License](https://img.shields.io/badge/license-MIT-green)
 
-Java 电商后端（Spring Boot 3）：商品与秒杀活动、Redis + Lua 原子扣减库存、RocketMQ 异步下单与超时关单、JWT 登录与商户/订单接口，前端为 Vue 3 单页应用。
+Java 电商后端（Spring Boot 4）：商品与秒杀活动、Redis + Lua 原子扣减库存、RocketMQ 异步下单与超时关单、JWT 登录与商户/订单接口，前端为 Vue 3 单页应用。
 
 ## 速览
 
@@ -19,12 +19,12 @@ AI 导购与商品检索在独立仓库：[Logos-solipsism/tradepilot](https://g
 | 层 | 选型 |
 | --- | --- |
 | 运行时 | JDK 17 |
-| 框架 | Spring Boot 3.2.5（Web / AOP / Validation / Actuator） |
-| 持久层 | MyBatis-Plus 3.5.5 + MySQL 8.0 |
+| 框架 | Spring Boot 4.2.0（Web / AspectJ / Validation / Actuator） |
+| 持久层 | MyBatis-Plus 3.5.19（boot4 starter）+ MySQL 8.0 |
 | 缓存与限流 | Redis 7.2（Lua 脚本扣减库存、空值缓存、黑名单） |
-| 消息 | RocketMQ 5.1.4（rocketmq-spring-boot-starter 2.3.0） |
-| 鉴权 | JWT（jjwt 0.12.5）+ Spring Security Crypto（BCrypt） |
-| 接口文档 | Knife4j 4.5.0（OpenAPI 3） |
+| 消息 | RocketMQ 5.1.4（rocketmq-spring-boot-starter 2.3.6） |
+| 鉴权 | JWT（jjwt 0.13.0）+ Spring Security Crypto（BCrypt） |
+| 接口文档 | springdoc-openapi 3.2.1（OpenAPI 3，`/swagger-ui.html`，JSON 在 `/v3/api-docs`） |
 | 前端 | Vue 3 + Vue Router 4 + Vite 6 |
 
 ## 本地运行
@@ -48,6 +48,9 @@ cd web && npm install && npm run dev
 
 数据库由 `server/src/main/resources/db/schema.sql` 与 `data.sql` 在 MySQL 容器首次启动时自动初始化。
 
+> 接口文档：升级到 Spring Boot 4 后 Knife4j 没有对应版本，改用官方 springdoc-openapi。
+> 文档页由 Knife4j 的 `/doc.html` 变为 `/swagger-ui.html`，原始 OpenAPI JSON 在 `/v3/api-docs`。
+
 ## 目录结构
 
 ```
@@ -56,7 +59,7 @@ trademall/
 │   └── src/main/java/com/trademall/
 │       ├── TradeMallApplication.java
 │       ├── common/         # 统一返回体、异常、缓存、限流、黑名单、MQ、链路追踪
-│       ├── config/         # Web / MyBatis-Plus / Redis / Knife4j 等配置
+│       ├── config/         # Web / MyBatis-Plus / Redis 等配置
 │       ├── modules/        # 业务模块：activity address agent ai auth bench cache cart merchant mq order product seckill sku trade
 │       └── monitor/        # 监控指标与阈值告警（alert / config / metrics）
 ├── web/                    # Vue 3 前端（Vite，开发端口 5274）

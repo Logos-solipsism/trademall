@@ -1594,6 +1594,37 @@ table.data-table tr:last-child td {
   border-bottom-left-radius: 3px;
 }
 
+/* 重新生成：贴在 AI 气泡下方，只在回答结束（不抖）且非首轮空气泡时出现。
+   做成低调的文字按钮而不是显眼的主按钮——它是「这次不满意」的出口，
+   不该在用户满意时抢注意力。 */
+.ac-regen {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 2px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ac-regen:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.ac-regen:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 停止按钮占的宽度与发送一致，切态时输入框不跳动 */
+.ac-stop {
+  background: var(--line-soft);
+  color: var(--text);
+}
+
 .ac-time {
   display: block;
   margin-top: 4px;
@@ -1605,6 +1636,20 @@ table.data-table tr:last-child td {
 .ac-typing {
   color: var(--text-3);
   font-size: 13px;
+}
+
+/* 流式输出时的光标：一闪一闪表示"还在生成"。
+   为什么不用转圈 spinner：正文已经在冒字了，再叠一个转圈会让人以为有两个加载态。 */
+.ac-caret {
+  display: inline-block;
+  margin-left: 1px;
+  animation: ac-caret-blink 1s steps(2, start) infinite;
+}
+
+@keyframes ac-caret-blink {
+  to {
+    visibility: hidden;
+  }
 }
 
 .ac-foot {
