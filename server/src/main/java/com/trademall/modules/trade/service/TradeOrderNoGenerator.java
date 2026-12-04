@@ -23,8 +23,17 @@ public final class TradeOrderNoGenerator {
     /** 普通订单前缀 */
     public static final String PREFIX_ORDER = "TR";
 
-    /** 退款单前缀 */
+    /** 退款单前缀（整单退，after_sale 表） */
     public static final String PREFIX_AFTER_SALE = "AS";
+
+    /**
+     * 部分退款单前缀（refund_order 表）。
+     *
+     * <p>与 AS 分开而不是共用：对账与客服排查时，「这是整单退还是部分退」必须一眼看得出来 ——
+     * 两者的金额口径不同（AS 退的是实付全额，RF 退的是分摊后的商品钱 + 可选运费），
+     * 共用前缀会逼着人回表 join 才知道该按哪套口径核。
+     */
+    public static final String PREFIX_REFUND = "RF";
 
     private static final DateTimeFormatter FORMAT = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
     private static final int SEQ_BOUND = 1_000_000;
@@ -41,6 +50,10 @@ public final class TradeOrderNoGenerator {
 
     public static String nextAfterSaleNo(Long userId) {
         return next(PREFIX_AFTER_SALE, userId);
+    }
+
+    public static String nextRefundNo(Long userId) {
+        return next(PREFIX_REFUND, userId);
     }
 
     /**

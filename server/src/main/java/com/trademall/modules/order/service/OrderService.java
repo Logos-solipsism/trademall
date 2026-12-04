@@ -63,6 +63,11 @@ public class OrderService {
      */
     @Transactional(rollbackFor = Exception.class)
     public SeckillOrder createOrder(String orderNo, Long userId, Long activityId, Long productId, Integer flashPrice) {
+        // 秒杀订单不参与优惠券（商业规则，不是技术妥协）：抢购价已是平台补贴后的价格，
+        // 再叠一张券等于同一件商品被补贴两次。因此本方法<b>不注入、不调用任何优惠券服务</b>，
+        // 也不接收 couponId —— 秒杀接口（/api/seckill/{activityId}）的入参里根本就没有这个字段。
+        // 让这条规则以"依赖不存在"的形式留在代码里，比写一句 if (couponId != null) 更可靠：
+        // 后者只是今天不生效，前者是结构上挂不上去。
         // 0) 用数据库里的当前价格校验：不一致就拒单，避免"展示价 399、成交价 499"这类纠纷
         FlashActivity current = activityMapper.selectById(activityId);
         if (current == null) {
@@ -209,7 +214,13 @@ public class OrderService {
         vo.put("activityTitle", activity == null ? "" : activity.getTitle());
         vo.put("productTitle", product == null ? "" : product.getTitle());
         vo.put("coverColor", product == null ? "#4f7cff" : product.getCoverColor());
+        // 秒杀订单的金额模型：成交价既是商品总额也是实付，优惠恒为 0。
+        // totalAmount / discountAmount 这两个键是为了让前端用同一套渲染逻辑，
+        // 值由 flashPrice 推导 —— 而不是查一遍 trade_order 的口径来"凑一个看起来一致的数"
         vo.put("flashPrice", order.getFlashPrice());
+        vo.put("totalAmount", order.getFlashPrice());
+        vo.put("payAmount", order.getFlashPrice());
+        vo.put("discountAmount", 0);
         vo.put("status", order.getStatus());
         vo.put("payTradeNo", order.getPayTradeNo());
         vo.put("createTime", order.getCreateTime() == null ? "" : order.getCreateTime().format(TIME_FORMAT));

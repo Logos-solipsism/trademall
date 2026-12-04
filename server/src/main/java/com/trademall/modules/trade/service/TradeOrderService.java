@@ -11,6 +11,9 @@ import com.trademall.modules.address.mapper.UserAddressMapper;
 import com.trademall.modules.cart.entity.CartItem;
 import com.trademall.modules.cart.mapper.CartItemMapper;
 import com.trademall.modules.cart.vo.CartLineView;
+import com.trademall.modules.coupon.entity.CouponTemplate;
+import com.trademall.modules.coupon.service.CouponAllocator;
+import com.trademall.modules.coupon.service.CouponService;
 import com.trademall.modules.sku.entity.ProductSku;
 import com.trademall.modules.sku.mapper.ProductSkuMapper;
 import com.trademall.modules.trade.entity.TradeOrder;
@@ -42,6 +45,10 @@ import java.util.concurrent.ThreadLocalRandom;
  * （WHERE 里带 status），只有真的改动了那一行才继续做副作用（回补库存）。
  * 「先查再写」在这里是错的：查与写之间别人可能已经付过款了。
  *
+ * <p>金额三件套：{@code total_amount}（商品总额）/ {@code discount_amount}（券抵扣，不含运费）/
+ * {@code freight_amount}（运费，不参与券），实付 {@code pay_amount = total − discount + freight}。
+ * 运费定价见 {@link FreightAllocator}（只定价、不摊到行）；秒杀订单走的是另一条链路，完全不收运费。
+ *
  * <p>库存直接扣 product_sku.stock（条件 UPDATE：{@code WHERE stock >= quantity}），
  * 不做两段式预占。代价是「下单未支付期间库存被占着」，收益是没有一张中间表要维护 ——
  * 秒杀链路已经证明了预扣 + 回补这套在单库上够用。
@@ -63,6 +70,7 @@ public class TradeOrderService {
     private final ProductSkuMapper skuMapper;
     private final MqProducer mqProducer;
     private final AfterSaleService afterSaleService;
+    private final CouponService couponService;
 
     /** 普通订单的支付截止时间（秒），与延迟消息、兜底扫描共用同一个配置项 */
     @Value("${trademall.trade.order-timeout-seconds:1800}")
@@ -80,6 +88,27 @@ public class TradeOrderService {
      */
     @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> createOrder(Long addressId) {
+        // 无券下单：userCouponId 为 null，下面这条路径不会进入任何优惠券分支（见 createOrderWithCoupon 的注释）
+        return createOrderWithCoupon(addressId, null);
+    }
+
+    /**
+     * 从购物车结算下单，可指定一张优惠券抵扣。
+     *
+     * <p><b>{@code userCouponId == null} 时，本方法与改动前的 {@code createOrder(Long)} 逐条等价</b>：
+     * 同样的校验顺序、同样的库存扣减顺序、同样的清购物车范围、同样的关单消息投递时机。
+     * 优惠券相关的一切都收在三处 {@code userCouponId != null} 的分支里，无券路径上一个都不会执行。
+     *
+     * <p>唯一的变化是<b>运费</b>（与券无关，两条路径都收）：商品总额满 9900 分免运费，
+     * 否则加 1000 分进 pay_amount。运费为 0 时（以及历史上从未收过运费的老订单）金额与改动前逐字一致 ——
+     * pay 仍恒等于 total、discount 仍恒为 0。
+     *
+     * <p>券在<b>订单与明细落库之后、扣库存之前</b>锁定，是刻意的顺序：
+     * 整单在一个事务里，任何一步失败都会把券的锁定一起回滚；而把券放到最前面校验、
+     * 放到落库之后才写状态，是为了让「券不可用」这类错误尽早抛出，不白插一条订单。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public Map<String, Object> createOrderWithCoupon(Long addressId, Long userCouponId) {
         Long userId = requireUserId();
         if (addressId == null) {
             throw new BizException("请选择收货地址");
@@ -123,13 +152,50 @@ public class TradeOrderService {
             }
         }
 
-        // 3) 订单主表：金额单位是「分」，不接优惠券与运费，pay_amount 恒等于 total_amount
+        // 2.4) 运费：按<b>商品总额</b>定价，与券无关（券只抵商品金额，运费永不参与优惠）。
+        // 满 9900 分（99 元）包邮，否则 1000 分（10 元）。门槛判定用 total 而不是实付：
+        // 用实付判定等于"用券把订单压到线下再收一次运费"，用户领了券反被倒扣一笔。
+        //
+        // 运费不摊到行：它是加项，一次配送服务与件数无关，退款只可能是「整笔退」或「一分不退」。
+        // 摊进去反而会让「退一箱的一半」莫名其妙退一半运费（见 FreightAllocator / RefundAmountCalculator）。
+        int freight = FreightAllocator.freightOf(total);
+
+        // 2.5) 优惠券：<b>只有带了券才会进入这一块</b>。无券路径上 discount 恒为 0、discountShares 恒为 null，
+        // 下面的金额、状态、库存与消息投递全部与改动前一致。
+        int discount = 0;
+        int[] discountShares = null;
+        if (userCouponId != null) {
+            // 归属 / 状态 / 有效期 / 门槛：读校验只负责给出人话，并发正确性由后面 lock() 的条件 UPDATE 保证
+            CouponTemplate template = couponService.requireUsable(userCouponId, userId, total);
+            discount = template.getDiscountAmount();
+            // 分摊按「行金额占总金额」比例、尾差归最后一行，逐分对得上订单总优惠
+            discountShares = CouponAllocator.allocate(
+                    items.stream().map(TradeOrderItem::getItemAmount).toList(), discount);
+            for (int i = 0; i < items.size(); i++) {
+                items.get(i).setDiscountAmount(discountShares[i]);
+            }
+        }
+
+        // 3) 订单主表：金额单位是「分」
+        //    pay_amount = total_amount − discount_amount + freight_amount
+        // 三个数各自独立落库，而不是只存实付：退款按明细口径算、对账要能指出是哪一块错。
+        // 包邮（freight == 0）且无券时，这行仍然等于改动前的样子：pay 恒等于 total。
         TradeOrder order = new TradeOrder();
         order.setOrderNo(TradeOrderNoGenerator.nextOrderNo(userId));
         order.setUserId(userId);
         order.setMerchantId(orderMerchantId);
         order.setTotalAmount((int) total);
-        order.setPayAmount((int) total);
+        order.setPayAmount((int) total + freight);
+        order.setDiscountAmount(0);
+        order.setFreightAmount(freight);
+        // 已退金额从 0 起算：部分退款靠它判断"商品钱退完了没有"，新单必须显式写 0
+        order.setRefundedAmount(0);
+        // 用了券才覆盖金额：无券时上面几行就是最终值（优惠为 0、实付 = 商品总额 + 运费）
+        if (userCouponId != null) {
+            order.setDiscountAmount(discount);
+            order.setPayAmount((int) total - discount + freight);
+            order.setUserCouponId(userCouponId);
+        }
         order.setStatus(TradeOrder.STATUS_PENDING_PAY);
         order.setReceiverName(address.getReceiverName());
         order.setReceiverPhone(address.getReceiverPhone());
@@ -146,6 +212,12 @@ public class TradeOrderService {
             item.setOrderNo(order.getOrderNo());
             item.setCreateTime(LocalDateTime.now());
             itemMapper.insert(item);
+        }
+
+        // 3.5) 锁定券：条件 UPDATE（WHERE status='UNUSED' AND user_id=?），命中 0 行说明被别的订单抢先锁走，
+        // 直接抛错让整单回滚 —— 券的锁定与订单在同一个事务里，不存在「订单落了但券没锁上」的中间态。
+        if (userCouponId != null) {
+            couponService.lock(userCouponId, userId, order.getOrderNo());
         }
 
         // 4) 逐条条件扣减库存：任意一条扣不动就抛异常，让已经插入的订单与明细一起回滚
@@ -262,6 +334,11 @@ public class TradeOrderService {
             // 条件更新 0 行：读完之后被超时关单或另一次支付抢先了
             throw new BizException("订单状态已变化，请刷新后查看");
         }
+        // 用了券的订单：LOCKED → USED。同一个事务里，核销失败则支付状态一并回滚，
+        // 绝不会出现「钱收了、券还挂在锁定上」这种券永远退不回去的状态。
+        if (order.getUserCouponId() != null) {
+            couponService.consume(order.getUserCouponId(), userId, orderNo);
+        }
         log.info("普通订单支付成功 orderNo={}, tradeNo={}", orderNo, tradeNo);
         return Map.of("orderNo", orderNo, "status", TradeOrder.STATUS_PAID, "message", "支付成功");
     }
@@ -278,6 +355,7 @@ public class TradeOrderService {
             throw new BizException("订单状态已变化，请刷新后查看");
         }
         restoreStock(orderNo);
+        releaseCoupon(order);
         log.info("用户取消订单并回补库存 orderNo={}", orderNo);
         return Map.of("orderNo", orderNo, "status", TradeOrder.STATUS_CANCELLED, "message", "订单已取消");
     }
@@ -303,8 +381,23 @@ public class TradeOrderService {
             return false;
         }
         restoreStock(orderNo);
+        releaseCoupon(order);
         log.info("普通订单超时关单并回补库存 orderNo={}", orderNo);
         return true;
+    }
+
+    /**
+     * 关单退券（用户取消与超时关单共用）。
+     *
+     * <p>只在订单确实用了券时才调用：{@code user_coupon_id} 为 null 的老订单不会碰到任何券逻辑。
+     * 券已经被核销（USED）时 {@code CouponService#release} 命中 0 行并自然返回 ——
+     * 那种情况下订单不可能是 PENDING_PAY，能走到这里的必然是一张还锁着的券。
+     */
+    private void releaseCoupon(TradeOrder order) {
+        if (order.getUserCouponId() == null) {
+            return;
+        }
+        couponService.release(order.getUserCouponId(), order.getUserId(), order.getOrderNo());
     }
 
     private void restoreStock(String orderNo) {
@@ -351,6 +444,13 @@ public class TradeOrderService {
         item.setPrice(line.getPrice());
         item.setQuantity(line.getQuantity());
         item.setItemAmount(line.getPrice() * line.getQuantity());
+        // 显式写 0 而不是留给数据库默认值：无券订单「每一行都没有优惠」是业务事实，
+        // 应该由代码写清楚、能被断言，而不是依赖一张表的 DEFAULT 恰好是 0
+        item.setDiscountAmount(0);
+        // 退款计数同样显式写 0：新单「一件都没退过」是业务事实，应该由代码写清楚、能被断言。
+        // 可退余量完全由它推导（quantity − refunded_quantity），漏写会让新单看起来已经退过款
+        item.setRefundedQuantity(0);
+        item.setRefundedAmount(0);
         return item;
     }
 
@@ -382,6 +482,8 @@ public class TradeOrderService {
         vo.put("status", order.getStatus());
         vo.put("totalAmount", order.getTotalAmount());
         vo.put("payAmount", order.getPayAmount());
+        vo.put("discountAmount", order.getDiscountAmount() == null ? 0 : order.getDiscountAmount());
+        vo.put("freightAmount", order.getFreightAmount() == null ? 0 : order.getFreightAmount());
         vo.put("skuCount", skuCount);
         vo.put("createTime", format(order.getCreateTime()));
         return vo;
@@ -392,6 +494,11 @@ public class TradeOrderService {
         vo.put("orderNo", order.getOrderNo());
         vo.put("totalAmount", order.getTotalAmount());
         vo.put("payAmount", order.getPayAmount());
+        vo.put("discountAmount", order.getDiscountAmount() == null ? 0 : order.getDiscountAmount());
+        // 运费与已退金额单独暴露：前端要能回答「这 10 块是什么」「已经退了多少」，
+        // 而不是拿 pay_amount 反推（反推出来的差额分不清是券、运费还是退款）
+        vo.put("freightAmount", order.getFreightAmount() == null ? 0 : order.getFreightAmount());
+        vo.put("refundedAmount", order.getRefundedAmount() == null ? 0 : order.getRefundedAmount());
         vo.put("status", order.getStatus());
         vo.put("receiverName", order.getReceiverName());
         vo.put("receiverPhone", order.getReceiverPhone());
@@ -421,6 +528,9 @@ public class TradeOrderService {
         vo.put("price", item.getPrice());
         vo.put("quantity", item.getQuantity());
         vo.put("itemAmount", item.getItemAmount());
+        vo.put("discountAmount", item.getDiscountAmount() == null ? 0 : item.getDiscountAmount());
+        vo.put("refundedQuantity", item.getRefundedQuantity() == null ? 0 : item.getRefundedQuantity());
+        vo.put("refundedAmount", item.getRefundedAmount() == null ? 0 : item.getRefundedAmount());
         return vo;
     }
 

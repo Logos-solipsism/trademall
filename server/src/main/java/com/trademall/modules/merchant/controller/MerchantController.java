@@ -5,6 +5,7 @@ import com.trademall.common.exception.BizException;
 import com.trademall.common.result.R;
 import com.trademall.modules.activity.service.ActivityService;
 import com.trademall.modules.auth.entity.SysUser;
+import com.trademall.modules.coupon.service.CouponService;
 import com.trademall.modules.order.service.OrderService;
 import com.trademall.modules.product.service.ProductService;
 import com.trademall.modules.sku.service.SkuService;
@@ -37,6 +38,7 @@ public class MerchantController {
     private final ActivityService activityService;
     private final OrderService orderService;
     private final SkuService skuService;
+    private final CouponService couponService;
 
     @Operation(summary = "创建商品")
     @PostMapping("/product")
@@ -130,6 +132,23 @@ public class MerchantController {
 
     /** 三个字段都可为 null：null 表示「这一项不改」，避免商家改价时把库存一并覆盖成 0 */
     public record SkuUpdateRequest(Integer price, Integer stock, Integer status) {
+    }
+
+    @Operation(summary = "创建优惠券（满减券）：面额/门槛/有效期/发放总量/每人限领")
+    @PostMapping("/coupon")
+    public R<Long> createCoupon(@RequestBody @Validated CouponRequest request) {
+        requireMerchant();
+        return R.ok(couponService.createTemplate(request.title(), request.discountAmount(),
+                request.thresholdAmount(), request.totalCount(), request.limitPerUser(),
+                request.startTime(), request.endTime()));
+    }
+
+    /** 券的字段全部必填：缺一个就会发出去一张语义不完整的券，而券一旦被领走就改不动了 */
+    public record CouponRequest(@NotBlank String title, @NotNull Integer discountAmount,
+                                @NotNull Integer thresholdAmount, @NotNull Integer totalCount,
+                                @NotNull Integer limitPerUser,
+                                @NotNull @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime startTime,
+                                @NotNull @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime endTime) {
     }
 
     public record ActivityUpdateRequest(@NotNull Integer totalStock,

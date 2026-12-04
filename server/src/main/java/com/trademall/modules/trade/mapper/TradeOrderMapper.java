@@ -47,8 +47,13 @@ public interface TradeOrderMapper extends BaseMapper<TradeOrder> {
      * 退款完成：把订单置成 REFUNDED。
      * WHERE 里带上可退状态：订单如果在审批过程中被改成别的状态（正常流程下不会），这里就命中 0 行，
      * 由调用方抛错回滚，而不是把状态硬改成一个语义上讲不通的值。
+     *
+     * <p>为什么 WHERE 里还要放行 {@code REFUNDED}：部分退款会把「商品钱退完」的订单先置成 REFUNDED，
+     * 此后一笔<b>合法</b>的整单退（例如把还剩的那点钱退掉）再走到这里时，
+     * 本意是「订单已经是退款完结态，什么都不用做」，而不是「状态变了，整笔回滚」。
+     * 状态要求没放宽（不可能从 CANCELLED / TIMEOUT 复活），只是把「已经是 REFUNDED」认成幂等成功。
      */
     @Update("UPDATE trade_order SET status = 'REFUNDED', version = version + 1, update_time = NOW() "
-            + "WHERE order_no = #{orderNo} AND status IN ('PAID', 'SHIPPED', 'COMPLETED')")
+            + "WHERE order_no = #{orderNo} AND status IN ('PAID', 'SHIPPED', 'COMPLETED', 'REFUNDED')")
     int markRefunded(@Param("orderNo") String orderNo);
 }

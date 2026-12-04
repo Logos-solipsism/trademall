@@ -1,6 +1,7 @@
 package com.trademall.modules.trade.controller;
 
 import com.trademall.common.result.R;
+import com.trademall.modules.trade.service.AfterSaleService;
 import com.trademall.modules.trade.service.TradeOrderService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -29,11 +30,13 @@ import java.util.Map;
 public class TradeOrderController {
 
     private final TradeOrderService tradeOrderService;
+    private final AfterSaleService afterSaleService;
 
-    @Operation(summary = "结算购物车中已勾选的行（下单）")
+    @Operation(summary = "结算购物车中已勾选的行（下单，可带一张优惠券）")
     @PostMapping
     public R<Map<String, Object>> create(@RequestBody @Validated CreateRequest request) {
-        return R.ok(tradeOrderService.createOrder(request.addressId()));
+        // userCouponId 为空即无券下单：走的是与改动前完全相同的路径
+        return R.ok(tradeOrderService.createOrderWithCoupon(request.addressId(), request.userCouponId()));
     }
 
     @Operation(summary = "我的普通订单（最新 50 条）")
@@ -73,7 +76,29 @@ public class TradeOrderController {
         return R.ok(tradeOrderService.applyAfterSale(orderNo, request.reason()));
     }
 
-    public record CreateRequest(@NotNull Long addressId) {
+    @Operation(summary = "申请部分退款（按订单行、按件退，一单可多次）")
+    @PostMapping("/{orderNo}/refund")
+    public R<Map<String, Object>> applyPartialRefund(
+            @PathVariable String orderNo,
+            @RequestBody @Validated PartialRefundRequest request) {
+        // 控制器 DTO 与服务层入参是两个类型：控制器只负责入参校验与解包，
+        // 服务层不接受 HTTP 结构，也就不会被"加一个请求字段"牵着改规则
+        List<AfterSaleService.PartialRefundRequest.ItemLine> lines = request.items().stream()
+                .map(line -> new AfterSaleService.PartialRefundRequest.ItemLine(
+                        line.orderItemId(), line.quantity()))
+                .toList();
+        return R.ok(afterSaleService.applyPartial(orderNo,
+                new AfterSaleService.PartialRefundRequest(request.reason(), lines)));
+    }
+
+    /** 只收「哪一行 + 几件」：金额由服务端按订单快照算，客户端传金额等于把定价权交出去 */
+    public record PartialRefundRequest(String reason, List<Line> items) {
+        public record Line(Long orderItemId, Integer quantity) {
+        }
+    }
+
+    /** userCouponId 可空：不传 / 传 null 就是无券下单，与改动前的请求体完全兼容 */
+    public record CreateRequest(@NotNull Long addressId, Long userCouponId) {
     }
 
     public record AfterSaleRequest(String reason) {
