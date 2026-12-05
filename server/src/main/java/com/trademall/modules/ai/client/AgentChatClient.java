@@ -3,6 +3,7 @@ package com.trademall.modules.ai.client;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import com.trademall.modules.ai.auth.InternalTicketSigner;
+import com.trademall.modules.ai.client.AgentChatResponse.Source;
 import com.trademall.modules.ai.client.AgentChatResponse.ToolCall;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -203,10 +204,15 @@ public class AgentChatClient {
         }
     }
 
-    /** 从 done 帧组装出与同步路径同形的响应对象，供埋点使用。 */
+    /**
+     * 从 done 帧组装出与同步路径同形的响应对象，供埋点与 sources 使用。
+     *
+     * <p>done 帧里的 sources 与同步路径的 data.sources 由 Python 侧同一个函数产生，
+     * 所以这里不需要任何"流式版本的特殊处理"——两边形状一致，解析也就只有一份。
+     */
     private AgentChatResponse toChatResponse(String sessionId, JsonNode doneFrame) {
         if (doneFrame == null) {
-            return new AgentChatResponse(null, sessionId, List.of(), null, null, null);
+            return new AgentChatResponse(null, sessionId, List.of(), null, null, null, List.of());
         }
         JsonNode usage = doneFrame.path("usage");
         return new AgentChatResponse(
@@ -215,7 +221,8 @@ public class AgentChatClient {
                 toolCalls(doneFrame.path("tool_calls")),
                 usage.path("input").isNumber() ? usage.path("input").asInt() : null,
                 usage.path("output").isNumber() ? usage.path("output").asInt() : null,
-                usage.path("total").isNumber() ? usage.path("total").asInt() : null);
+                usage.path("total").isNumber() ? usage.path("total").asInt() : null,
+                sources(doneFrame.path("sources")));
     }
 
     /** 读非 2xx 响应体（最多取一小段），用于错误文案；读不出来就返回空串。 */
@@ -266,7 +273,7 @@ public class AgentChatClient {
         }
         JsonNode data = root.path("data");
         if (data.isMissingNode() || data.isNull()) {
-            return new AgentChatResponse(null, null, null, null, null, null);
+            return new AgentChatResponse(null, null, null, null, null, null, List.of());
         }
         JsonNode usage = data.path("usage");
         return new AgentChatResponse(
@@ -275,7 +282,29 @@ public class AgentChatClient {
                 toolCalls(data.path("tool_calls")),
                 usage.path("input").isNumber() ? usage.path("input").asInt() : null,
                 usage.path("output").isNumber() ? usage.path("output").asInt() : null,
-                usage.path("total").isNumber() ? usage.path("total").asInt() : null);
+                usage.path("total").isNumber() ? usage.path("total").asInt() : null,
+                sources(data.path("sources")));
+    }
+
+    /**
+     * 解析 sources。缺失 / 为 null / 不是数组一律给空列表——**不伪造**也不报错。
+     *
+     * <p>为什么与 {@link AgentSearchResponse} 的 hits 口径不同（那边 null 当失败）：
+     * sources 是<b>增强信息</b>，没有它答案照样完整可读；而 hits 为空是搜索的业务结论。
+     * 把"这一轮没有引用"当成下游故障，会把一次正常的寒暄对话记成失败。
+     */
+    private List<Source> sources(JsonNode node) {
+        if (node == null || !node.isArray() || node.isEmpty()) {
+            return List.of();
+        }
+        List<Source> out = new ArrayList<>();
+        for (JsonNode item : node) {
+            out.add(new Source(
+                    item.path("product_id").isNumber() ? item.path("product_id").asLong() : null,
+                    item.path("title").isString() ? item.path("title").asString() : null,
+                    item.path("tool").isString() ? item.path("tool").asString() : null));
+        }
+        return out;
     }
 
     private List<ToolCall> toolCalls(JsonNode node) {

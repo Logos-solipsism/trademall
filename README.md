@@ -188,7 +188,8 @@ trademall/
 - `GET /after-sales?userId=&orderNo=&status=` 退款单查询（`status` 只接受 `APPLIED`/`APPROVED`/`REJECTED`/`REFUNDED`）
 
 `/api/ai`（浏览器侧 AI 对话，转发给 Python Agent 服务）
-- `POST /chat` 提问，body `{"message":"...","sessionId":null}`；返回 `R<String>`，`data` 就是回答正文；单用户 60 秒 10 次限流，下游不可用时返回降级文案而不是报错
+- `POST /chat` 提问，body `{"message":"...","sessionId":null}`；返回 `R<ChatAnswerVO>`，`data.answer` 是回答正文、`data.sources` 是引用来源数组（`{productId, title, tool}`，**从工具返回里提取，不是模型标注**，详见 `tradepilot/app/agent/sources.py`）；单用户 60 秒 10 次限流，下游不可用时返回降级文案（`data.sources` 为空数组）而不是报错
+- `POST /chat/stream` 同上，但走 SSE：`delta` 帧带 `text`（既有结构不变），`done` 帧带 `session_id` 与 `sources`，`error` 帧带 `message`
 - `POST /search` 商品搜索，body `{"query":"...","topK":10}`（`topK` 可空，缺省 10，范围 1..50）；返回 `R<List<Hit>>`，`data` 是命中列表（`id` / `title` / `minPrice` / `skuCount` / `score`），前端直接渲染；单用户 60 秒 30 次限流，下游故障回 `R.fail(503, "搜索服务暂时不可用，请稍后再试。")`——**不回空列表**（空列表的意思是"没有匹配"，不是"坏了"）
 
 `/api/bench`（压测辅助，仅用于本地验证）

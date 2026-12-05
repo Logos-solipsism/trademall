@@ -10,6 +10,7 @@ import com.trademall.modules.ai.client.AgentChatResponse;
 import com.trademall.modules.ai.client.AgentSearchClient;
 import com.trademall.modules.ai.client.AgentSearchCommand;
 import com.trademall.modules.ai.client.AgentSearchResponse;
+import com.trademall.modules.ai.vo.ChatAnswerVO;
 import com.trademall.monitor.MetricsNames;
 import com.trademall.monitor.metrics.AiMetrics;
 import io.micrometer.core.instrument.Timer;
@@ -66,10 +67,19 @@ public class AiController {
 
     private final AiMetrics aiMetrics;
 
+    /**
+     * 同步对话：data 是 {@link ChatAnswerVO}（回答正文 + 引用来源）。
+     *
+     * <p>为什么从 {@code R<String>} 换成 {@code R<ChatAnswerVO>}：sources 的价值在于给用户看，
+     * 只写日志等于做了个用户看不见的功能。详见 {@link ChatAnswerVO} 的注释。
+     *
+     * <p>降级路径也回同一个形状（answer=FALLBACK_ANSWER / sources=空列表）：
+     * 前端只解析一种结构，不会出现"失败时字段突然消失"。
+     */
     @SlidingWindowLimit(key = "ai_chat", windowSeconds = 60, maxRequests = 10,
             dimension = SlidingWindowLimit.Dimension.USER, message = "提问太快啦，休息一下再问")
     @PostMapping("/chat")
-    public R<String> chat(@Valid @RequestBody ChatRequest request) {
+    public R<ChatAnswerVO> chat(@Valid @RequestBody ChatRequest request) {
         Long userId = UserContext.userId();
         String traceId = MDC.get(TraceUtil.MDC_KEY);
         // 总耗时与转发耗时各用一个 Sample：Sample 只能 stop 一次，两次 stop 就是两个样本，
@@ -88,21 +98,43 @@ public class AiController {
             if (answer == null || answer.isBlank()) {
                 aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
                 aiMetrics.recordFailure(sample);
-                return R.ok(FALLBACK_ANSWER);
+                return R.ok(fallback());
             }
             // 停止信号只跟"下游往返"这一段绑定：token/工具名只是对返回体的解读，不属于转发
             aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_SUCCESS);
             aiMetrics.recordTokens(response.tokenInput(), response.tokenOutput(), response.tokenTotal());
             aiMetrics.recordToolCalls(toolNames(response.toolCalls()));
             aiMetrics.recordSuccess(sample);
-            return R.ok(answer);
+            // 引用只跟着成功答案出去：降级路径上面已经返回，不会留下"答案没了却还有来源"的半截体
+            return R.ok(new ChatAnswerVO(answer, sources(response)));
         } catch (Exception e) {
             aiMetrics.recordForward(forward, startedNanos, MetricsNames.RESULT_FAILURE);
             aiMetrics.recordFailure(sample);
             // 不回 500、不回栈：对外只暴露一句文案，细节进日志（带 traceId 才能和 Python 侧日志对上）
             log.error("AI 对话转发失败 traceId={}, userId={}, cause={}", traceId, userId, e.getMessage());
-            return R.ok(FALLBACK_ANSWER);
+            return R.ok(fallback());
         }
+    }
+
+    /** 降级答案 + 空来源：任何失败路径都用这一个值，前端只有一种解析形状。 */
+    private static ChatAnswerVO fallback() {
+        return new ChatAnswerVO(FALLBACK_ANSWER, List.of());
+    }
+
+    /**
+     * 把 Python 侧的 sources 映射成对外的 {@link ChatAnswerVO.Source}。
+     *
+     * <p>这里刻意<b>不做</b>两件事：不过滤、不重排。sources 已经是 Python 侧按工具返回
+     * 顺序去重后的结果，Java 再"顺手整理"一次就多了一处可能与护栏判据分叉的地方。
+     * 唯一做的是 null → 空列表（解析层已保证，这里只是防御）。
+     */
+    private static List<ChatAnswerVO.Source> sources(AgentChatResponse response) {
+        if (response == null || response.sources() == null || response.sources().isEmpty()) {
+            return List.of();
+        }
+        return response.sources().stream()
+                .map(s -> new ChatAnswerVO.Source(s.productId(), s.title(), s.tool()))
+                .toList();
     }
 
 
@@ -160,6 +192,9 @@ public class AiController {
                             if (response != null && response.sessionId() != null) {
                                 done.put("session_id", response.sessionId());
                             }
+                            // sources 只加在 done 帧末尾：delta 帧的既有结构一个字节都不动。
+                            // 与 Python 侧一致——一帧只该有一件事，来源属于"这条流的完整账"。
+                            done.put("sources", sources(response));
                             send(emitter, "done", done);
                             aiMetrics.recordSuccess(sample);
                             emitter.complete();

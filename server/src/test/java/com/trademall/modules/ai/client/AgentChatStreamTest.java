@@ -158,6 +158,33 @@ class AgentChatStreamTest {
     }
 
     @Test
+    @DisplayName("done 帧带 sources -> 与同步路径同一套解析，流式不会少给引用")
+    void parsesSourcesFromDoneFrame() {
+        // 帧的字面形态照抄 Python 侧 _sse_stream 的 done：sources 追加在 usage 之后，
+        // 字段名是下划线 product_id（与 data.sources 完全一致）
+        String sse = frame("{\"type\":\"delta\",\"text\":\"推荐这两双\"}")
+                + frame("{\"type\":\"done\",\"session_id\":\"s-3\",\"tool_calls\":[],"
+                        + "\"usage\":{\"input\":11,\"output\":22,\"total\":33},"
+                        + "\"sources\":["
+                        + "{\"product_id\":45,\"title\":\"轻量跑步鞋\",\"tool\":\"search_products\"},"
+                        + "{\"product_id\":46,\"title\":\"越野跑鞋\",\"tool\":\"get_product_detail\"}]}");
+        AgentChatClient client = serve(exchange -> sendSse(exchange, sse));
+
+        List<String> deltas = new ArrayList<>();
+        List<AgentChatResponse> dones = new ArrayList<>();
+        client.chatStream(new AgentChatCommand(7L, null, "hi", "t-7"), deltas::add, dones::add);
+
+        assertEquals(1, dones.size());
+        AgentChatResponse response = dones.get(0);
+        assertEquals(2, response.sources().size(),
+                "done 帧里的 sources 丢了，流式用户就永远看不到引用——而这条路径才是浏览器在用的");
+        assertEquals(45L, response.sources().get(0).productId());
+        assertEquals("轻量跑步鞋", response.sources().get(0).title());
+        assertEquals("search_products", response.sources().get(0).tool());
+        assertEquals(46L, response.sources().get(1).productId());
+    }
+
+    @Test
     @DisplayName("注释帧 / heartbeat / 空 data / 只有 event 的帧：全部忽略，不影响正常帧解析")
     void ignoresCommentsHeartbeatsAndEmptyFrames() {
         // 真实网关与中间层会往里塞保活注释（: keep-alive）和各种无 data 的字段；
@@ -184,6 +211,7 @@ class AgentChatStreamTest {
         assertEquals("s-2", dones.get(0).sessionId());
         assertEquals(List.of(), dones.get(0).toolCalls(), "done 不带 tool_calls 时给空列表，不要给 null");
         assertNull(dones.get(0).tokenInput(), "done 不带 usage 时 token 保持 null，不能伪造成 0");
+        assertEquals(List.of(), dones.get(0).sources(), "done 不带 sources 时给空列表，不要给 null");
     }
 
     @Test

@@ -97,6 +97,15 @@ class AgentChatClientTest {
                 + "\"usage\":{\"input\":11,\"output\":22,\"total\":33}}}";
     }
 
+    /** data 里带 sources 的信封：字段名与 Python 侧逐字一致（下划线 product_id）。 */
+    private static String envelopeWithSources() {
+        return "{\"code\":0,\"message\":\"ok\",\"data\":{\"answer\":\"推荐这两双\",\"session_id\":\"s-1\","
+                + "\"tool_calls\":[],\"usage\":{\"input\":11,\"output\":22,\"total\":33},"
+                + "\"sources\":["
+                + "{\"product_id\":45,\"title\":\"轻量跑步鞋\",\"tool\":\"search_products\"},"
+                + "{\"product_id\":46,\"title\":\"越野跑鞋\",\"tool\":\"get_product_detail\"}]}}";
+    }
+
     @Test
     @DisplayName("请求头带 X-Internal-Ticket，且格式为 userId.ts.nonce.hex64")
     void sendsInternalTicketHeader() {
@@ -185,6 +194,57 @@ class AgentChatClientTest {
     }
 
     @Test
+    @DisplayName("data.sources 被完整解析：product_id -> productId，顺序与 Python 一致")
+    void parsesSources() {
+        responseStatus = 200;
+        responseBody = envelopeWithSources();
+        AgentChatResponse response = client.chat(new AgentChatCommand(7L, null, "hi", null));
+
+        assertEquals(2, response.sources().size());
+        assertEquals(45L, response.sources().get(0).productId());
+        assertEquals("轻量跑步鞋", response.sources().get(0).title());
+        assertEquals("search_products", response.sources().get(0).tool());
+        assertEquals(46L, response.sources().get(1).productId());
+        assertEquals("get_product_detail", response.sources().get(1).tool());
+    }
+
+    @Test
+    @DisplayName("没有 sources 字段 -> 空列表而不是 null：前端少一次判空")
+    void missingSourcesYieldsEmptyList() {
+        responseStatus = 200;
+        responseBody = successEnvelope();
+        AgentChatResponse response = client.chat(new AgentChatCommand(7L, null, "hi", null));
+
+        assertNotNull(response.sources(), "sources 缺失时给空列表，绝不给 null");
+        assertTrue(response.sources().isEmpty());
+    }
+
+    @Test
+    @DisplayName("sources 里条目残缺 -> 缺的字段是 null，不抛也不补默认值")
+    void partialSourceYieldsNulls() {
+        responseStatus = 200;
+        responseBody = "{\"code\":0,\"message\":\"ok\",\"data\":{\"answer\":\"答\",\"session_id\":\"s-1\","
+                + "\"sources\":[{\"product_id\":45}]}}";
+        AgentChatResponse response = client.chat(new AgentChatCommand(7L, null, "hi", null));
+
+        assertEquals(1, response.sources().size());
+        assertEquals(45L, response.sources().get(0).productId());
+        assertNull(response.sources().get(0).title(), "缺字段就是 null，不塞空串冒充\"有标题\"");
+        assertNull(response.sources().get(0).tool());
+    }
+
+    @Test
+    @DisplayName("sources 不是数组 -> 空列表，不把下游的坏形状当异常抛给上层")
+    void nonArraySourcesYieldsEmptyList() {
+        responseStatus = 200;
+        responseBody = "{\"code\":0,\"message\":\"ok\",\"data\":{\"answer\":\"答\",\"session_id\":\"s-1\","
+                + "\"sources\":\"oops\"}}";
+        AgentChatResponse response = client.chat(new AgentChatCommand(7L, null, "hi", null));
+
+        assertTrue(response.sources().isEmpty());
+    }
+
+    @Test
     @DisplayName("data 为 null -> 返回全 null 的响应，由调用方决定降级文案")
     void nullDataYieldsNulls() {
         responseStatus = 200;
@@ -195,6 +255,7 @@ class AgentChatClientTest {
         assertNull(response.tokenInput());
         assertNull(response.tokenOutput());
         assertNull(response.tokenTotal());
+        assertTrue(response.sources().isEmpty(), "data 为 null 时 sources 是空列表，不是 null");
     }
 
     @Test

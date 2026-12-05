@@ -367,10 +367,18 @@ async function send(text, opts) {
         promptMessage.traceId = traceId
       },
       onDelta: append,
-      onDone: function (sid) {
+      onDone: function (sid, sources) {
         // 服务端实际用的 session_id 优先：后续轮次必须带同一个值，否则历史接不上
         if (sid) {
           sessionId.value = sid
+        }
+        // 引用挂在**这一条**回答上，不是全局：用户在同一个会话里问了好几个商品，
+        // 把 sources 放成一个全局列表，会让第二条回答底下出现第一条的引用。
+        const m = findMessage(bot.id)
+        if (m) {
+          m.sources = Array.isArray(sources) ? sources.filter(function (s) {
+            return s && typeof s.productId === 'number'
+          }) : []
         }
         finish('')
         // 只标「流走完了」，不标「这轮结束了」——用户可能接着在 8 秒内关页面，
@@ -410,6 +418,12 @@ async function send(text, opts) {
       sending.value = false
     }
   }
+}
+
+/** 来源的展示文案：标题为空时退回「商品 #id」，而不是渲染成一个空白链接。 */
+function sourceLabel(source) {
+  const title = String(source.title || '').trim()
+  return title || '商品 #' + source.productId
 }
 
 /** 输入框发送入口（Enter / 按钮） */
@@ -482,6 +496,23 @@ function clearChat() {
             {{ m.text }}<span v-if="m.streaming" class="ac-caret">▍</span>
             <span class="ac-time">{{ m.time }}</span>
           </div>
+          <!-- 引用来源：来自后端从**工具返回**里提取的 id，不是模型自己标的，
+               所以点进去一定是个真实查过的商品。流式过程中不渲染（streaming 时不显示），
+               避免引用比答案先出现、又在中途变化。 -->
+          <div
+            v-if="m.role === 'assistant' && !m.streaming && m.sources && m.sources.length"
+            class="ac-sources"
+          >
+            <span class="ac-sources-label">来源</span>
+            <router-link
+              v-for="s in m.sources"
+              :key="s.productId"
+              class="ac-source"
+              :to="'/product/' + s.productId"
+            >
+              {{ sourceLabel(s) }}
+            </router-link>
+          </div>
           <button
             v-if="m.role === 'assistant' && !m.streaming && m.regenFrom"
             class="ac-regen"
@@ -533,3 +564,32 @@ function clearChat() {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 引用来源：样式从简——它只是答案的脚注，抢了正文的注意力就是喧宾夺主 */
+.ac-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0 8px;
+  font-size: 13px;
+}
+
+.ac-sources-label {
+  color: var(--text-3);
+}
+
+.ac-source {
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--text-2);
+  text-decoration: none;
+}
+
+.ac-source:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+</style>

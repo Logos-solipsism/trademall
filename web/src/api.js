@@ -168,8 +168,10 @@ export async function request(path, options = {}) {
  *
  * @param {string} message
  * @param {string|null} sessionId
- * @param {{onDelta: (t:string)=>void, onDone: (sid:string)=>void, onError: (msg:string)=>void,
- *          onStart?: (traceId:string)=>void}} handlers
+ * @param {{onDelta: (t:string)=>void, onDone: (sid:string, sources:Array)=>void,
+ *          onError: (msg:string)=>void, onStart?: (traceId:string)=>void}} handlers
+ *        onDone 的第二个参数是引用来源 [{productId, title, tool}]，由后端从**工具返回**提取，
+ *        不是模型标注的——所以它不会出现"答案里编了个 id、来源里也跟着列出来"的情况。
  * @param {{signal?: AbortSignal}} [options] 中断支持：signal 一 abort，read() 立刻以 AbortError 拒绝
  */
 export async function streamChat(message, sessionId, handlers, options = {}) {
@@ -268,7 +270,9 @@ function handleFrame(rawFrame, handlers) {
     if (frame.type === 'delta' && frame.text) {
       handlers.onDelta(frame.text)
     } else if (frame.type === 'done') {
-      handlers.onDone(frame.session_id || '')
+      // sources 与 delta 帧无关，只在这一帧出现：缺失或形状不对都退回空数组，
+      // 让「后端没给引用」和「这一轮真的一条来源都没有」在渲染层是同一条路径。
+      handlers.onDone(frame.session_id || '', Array.isArray(frame.sources) ? frame.sources : [])
     } else if (frame.type === 'error') {
       handlers.onError(frame.message || '助手暂时不可用，请稍后再试。')
     }

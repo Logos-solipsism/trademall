@@ -68,8 +68,12 @@ class AiControllerTest {
         return new AgentChatResponse(answer, "s-1", tools, in, out, total);
     }
 
+    private AgentChatResponse responseWithSources(String answer, List<AgentChatResponse.Source> sources) {
+        return new AgentChatResponse(answer, "s-1", List.of(), 11, 22, 33, sources);
+    }
+
     @Test
-    @DisplayName("POST /api/ai/chat -> R<String>，data 就是回答文本")
+    @DisplayName("POST /api/ai/chat -> R<ChatAnswerVO>，data.answer 是回答文本、data.sources 是引用")
     void returnsAnswer() throws Exception {
         login();
         when(aiMetrics.start()).thenReturn(sample);
@@ -79,9 +83,45 @@ class AiControllerTest {
                         .content("{\"message\":\"hi\",\"sessionId\":null}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
-                .andExpect(jsonPath("$.data").value("你好，我在"));
+                .andExpect(jsonPath("$.data.answer").value("你好，我在"))
+                .andExpect(jsonPath("$.data.sources.length()").value(0));
 
         verify(aiMetrics).recordSuccess(sample);
+    }
+
+    @Test
+    @DisplayName("data.sources 透传 Python 的引用：productId/title/tool 逐字映射，顺序不变")
+    void returnsSources() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(client.chat(any())).thenReturn(responseWithSources("推荐这两双", List.of(
+                new AgentChatResponse.Source(45L, "轻量跑步鞋", "search_products"),
+                new AgentChatResponse.Source(46L, "越野跑鞋", "get_product_detail"))));
+
+        mockMvc.perform(post("/api/ai/chat").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"message\":\"hi\"}"))
+                .andExpect(jsonPath("$.data.answer").value("推荐这两双"))
+                .andExpect(jsonPath("$.data.sources.length()").value(2))
+                .andExpect(jsonPath("$.data.sources[0].productId").value(45))
+                .andExpect(jsonPath("$.data.sources[0].title").value("轻量跑步鞋"))
+                .andExpect(jsonPath("$.data.sources[0].tool").value("search_products"))
+                .andExpect(jsonPath("$.data.sources[1].productId").value(46))
+                // Java 侧不重排、不过滤：顺序就是 Python 按工具返回给出的顺序
+                .andExpect(jsonPath("$.data.sources[1].tool").value("get_product_detail"));
+    }
+
+    @Test
+    @DisplayName("sources 为 null -> 空数组，不是 null；前端不需要为它判空")
+    void nullSourcesBecomesEmptyList() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+        when(client.chat(any())).thenReturn(responseWithSources("答", null));
+
+        mockMvc.perform(post("/api/ai/chat").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"message\":\"hi\"}"))
+                .andExpect(jsonPath("$.data.answer").value("答"))
+                .andExpect(jsonPath("$.data.sources").isArray())
+                .andExpect(jsonPath("$.data.sources.length()").value(0));
     }
 
     @Test
@@ -113,7 +153,8 @@ class AiControllerTest {
                         .content("{\"message\":\"hi\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
-                .andExpect(jsonPath("$.data").value(AiController.FALLBACK_ANSWER));
+                .andExpect(jsonPath("$.data.answer").value(AiController.FALLBACK_ANSWER))
+                .andExpect(jsonPath("$.data.sources.length()").value(0));
 
         verify(aiMetrics).recordFailure(sample);
     }
@@ -128,7 +169,8 @@ class AiControllerTest {
         mockMvc.perform(post("/api/ai/chat").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"message\":\"hi\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data").value(AiController.FALLBACK_ANSWER));
+                .andExpect(jsonPath("$.data.answer").value(AiController.FALLBACK_ANSWER))
+                .andExpect(jsonPath("$.data.sources.length()").value(0));
     }
 
     @Test
@@ -142,7 +184,9 @@ class AiControllerTest {
                         .content("{\"message\":\"hi\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
-                .andExpect(jsonPath("$.data").value(AiController.FALLBACK_ANSWER));
+                .andExpect(jsonPath("$.data.answer").value(AiController.FALLBACK_ANSWER))
+                // 降级时不能留下任何指向商品的线索：引用必须与答案同源
+                .andExpect(jsonPath("$.data.sources.length()").value(0));
 
         verify(aiMetrics).recordFailure(sample);
         verify(aiMetrics, never()).recordSuccess(any());
@@ -159,7 +203,7 @@ class AiControllerTest {
 
         mockMvc.perform(post("/api/ai/chat").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"message\":\"hi\"}"))
-                .andExpect(jsonPath("$.data").value("答"));
+                .andExpect(jsonPath("$.data.answer").value("答"));
 
         verify(aiMetrics).recordTokens(11, 22, 33);
         @SuppressWarnings("unchecked")
@@ -178,7 +222,7 @@ class AiControllerTest {
 
         mockMvc.perform(post("/api/ai/chat").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"message\":\"hi\"}"))
-                .andExpect(jsonPath("$.data").value(AiController.FALLBACK_ANSWER));
+                .andExpect(jsonPath("$.data.answer").value(AiController.FALLBACK_ANSWER));
 
         verify(aiMetrics, never()).recordTokens(anyInt(), anyInt(), anyInt());
         verify(aiMetrics, never()).recordToolCalls(anyList());

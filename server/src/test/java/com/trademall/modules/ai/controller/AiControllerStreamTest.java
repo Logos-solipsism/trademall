@@ -137,6 +137,54 @@ class AiControllerStreamTest {
     }
 
     @Test
+    @DisplayName("done 帧带 sources，delta 帧结构不动")
+    void doneFrameCarriesSources() throws Exception {
+        login();
+        when(aiMetrics.start()).thenReturn(sample);
+
+        doAnswer(inv -> {
+            Consumer<String> onDelta = inv.getArgument(1);
+            Consumer<com.trademall.modules.ai.client.AgentChatResponse> onDone = inv.getArgument(2);
+            onDelta.accept("推荐这两双");
+            onDone.accept(new com.trademall.modules.ai.client.AgentChatResponse(
+                    null, "s-7", java.util.List.of(), 11, 22, 33,
+                    java.util.List.of(
+                            new com.trademall.modules.ai.client.AgentChatResponse.Source(
+                                    45L, "轻量跑步鞋", "search_products"),
+                            new com.trademall.modules.ai.client.AgentChatResponse.Source(
+                                    46L, "越野跑鞋", "get_product_detail"))));
+            return null;
+        }).when(client).chatStream(any(), any(), any());
+
+        MvcResult result = mockMvc.perform(post("/api/ai/chat/stream")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"message\":\"hi\"}"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        awaitAsyncResult(result);
+
+        String body = mockMvc.perform(asyncDispatch(result))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString(StandardCharsets.UTF_8);
+
+        assertTrue(body.contains("\"sources\""), "done 帧必须带 sources，否则浏览器这条路径拿不到引用: " + body);
+        assertTrue(body.contains("\"productId\":45"), body);
+        assertTrue(body.contains("轻量跑步鞋"), body);
+        assertTrue(body.contains("\"tool\":\"search_products\""), body);
+
+        // delta 帧的既有结构一个字节都不动：只有 type 与 text 两个字段
+        String deltaFrame = body.lines()
+                .filter(line -> line.startsWith("data:"))
+                .filter(line -> line.contains("\"type\":\"delta\""))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(!deltaFrame.contains("sources"), "delta 帧不该带 sources：一帧只该有一件事: " + deltaFrame);
+    }
+
+    @Test
     @DisplayName("下游抛错时推 error 事件而不是 500，已经吐出的字不消失")
     void emitsErrorFrameOnFailure() throws Exception {
         login();
