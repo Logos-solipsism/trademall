@@ -94,6 +94,14 @@ trademall:
     timeout-fallback-grace-seconds: 60
     # 兜底扫描间隔（毫秒）：延迟消息会丢（发送失败/broker 抖动/重试耗尽进死信），这个任务只兜漏网的几条
     timeout-fallback-interval-ms: 60000
+  # 商品推荐：离线算好、在线只查（见 RecommendationJob / RecommendationService）。
+  # 两个值都是「策略值」，不是实测最优值。
+  recommend:
+    # 首轮延迟（毫秒）：启动后不立刻抢资源，等服务真正起来再算第一轮
+    initial-delay-ms: 60000
+    # 刷新间隔（毫秒）：默认一小时。调小=结果更新鲜但库压力更大；
+    # 推荐不是实时功能，这个值和「用户能忍受多久看到同一批推荐」挂钩，不与数据量挂钩
+    interval-ms: 3600000
   # 应用层 IP 黑名单：被限流的客户端在过滤器层就拒掉，不用再跑限流 Lua。
   # 下面四个都是「策略值」，不是实测最优值 —— 生产必须按真实流量分布调（下面给的是演示默认值）。
   blacklist:

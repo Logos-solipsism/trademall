@@ -632,3 +632,37 @@ CREATE TABLE IF NOT EXISTS user_browse_history (
 ALTER TABLE trade_order
     ADD KEY idx_merchant_pay_time (merchant_id, pay_time);
 
+
+-- ⑨ 商品推荐结果表（离线算好、在线只查）
+--
+-- 这张表存在的唯一理由：推荐不能现算。请求时现算 = 查足迹 → 找相似 → 排序，
+-- 那是把离线计算塞进请求路径，热门用户一多就扛不住（参考 Gorse 的分层：master 训练 / worker 算 / server 只读）。
+-- 所以「算什么」发生在 RecommendationJob 里，「读什么」发生在 RecommendationService 里，两边只通过这张表见面。
+--
+-- user_id = 0 是**保留值**，代表「全站热销榜」而不是某个真人（真人 id 从 1 开始）：
+-- 冷启动/兜底必须读到一个离线就算好的热销榜，否则在线接口为了兜底又得现算一遍，
+-- 这张表「在线只读」的边界当场就破了。用 0 而不是单独建一张 hot_product 表：
+-- 两张表意味着两套读法、两套排序、两处 DDL，而它们的查询形状完全一样。
+--
+-- 覆盖写：Job 每轮「先批量 upsert 新结果，再删掉掉榜的旧行」，所以同一用户的结果永远是同一轮算出来的，
+-- 不会出现「一半是上个月的、一半是这个月的」；顺序也不能反过来 —— 先全删再插会留下一个
+-- 「这个用户没有任何推荐」的窗口，而热销榜（user_id=0）正是兜底本身，它一空新用户就看到空列表。
+CREATE TABLE IF NOT EXISTS user_recommendation (
+    id           BIGINT      NOT NULL AUTO_INCREMENT,
+    user_id      BIGINT      NOT NULL COMMENT '被推荐的用户；0 = 全站热销榜（保留值，不对应任何真人）',
+    product_id   BIGINT      NOT NULL COMMENT '被推荐的商品',
+    score        INT         NOT NULL DEFAULT 0 COMMENT '推荐分 × 1000 的整数（1000 = 满分）：整数存，全程不出现浮点',
+    -- 长度 32 而不是任务书写的 20：枚举值里 favorited_same_category 是 23 个字符，
+    -- 用 VARCHAR(20) 在严格模式下插入直接报错、在非严格模式下会被静默截断成
+    -- 'favorited_same_cate' —— 而 reason 的全部价值就是「可追溯」，截断之后它既不等于任何枚举值，
+    -- 也没法按它分组统计。宁可把列放宽，也不让一个语义列存进读得出来但认不出来的东西。
+    reason       VARCHAR(32) NOT NULL DEFAULT 'hot' COMMENT '推荐理由（枚举值，不做自然语言生成）：bought_same_category / favorited_same_category / browsed_same_category / hot',
+    generated_at DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '这一行是哪一轮算出来的：覆盖写会把整批一起刷新',
+    PRIMARY KEY (id),
+    -- 同一用户同一商品只留一条：覆盖写的 upsert 依赖它才能把「重复插入」变成「更新分数」
+    UNIQUE KEY uk_user_product (user_id, product_id),
+    -- 在线查询只走这一个索引：WHERE user_id = ? ORDER BY score DESC LIMIT ?
+    -- 索引方向必须与 ORDER BY 一致（降序），否则 MySQL 要先把该用户全部候选读出来再 filesort。
+    -- 注意 DESC 索引需要 MySQL 8.0+；低版本会忽略方向但仍能用于等值前缀，正确性不受影响，只是多一次排序。
+    KEY idx_user_score (user_id, score DESC)
+) ENGINE = InnoDB COMMENT '商品推荐结果表（离线算好、在线只查；user_id=0 为全站热销榜）';
