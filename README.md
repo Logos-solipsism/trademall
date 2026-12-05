@@ -153,6 +153,31 @@ trademall/
 - `GET /browse/history?page=` 我的浏览记录（最近浏览在前，**同一商品只出现一次**）
 - 浏览记录由 `GET /api/product/{id}` **自动异步写入**：未登录不记，写入失败静默，且不进入详情接口的返回路径
 
+`/api/category`（公开，商品分类三级树）
+- `GET /tree` 完整三级类目树（一次查库 + 内存组树，不走 N+1）；停用类目不出现在树上，其子树一并不可见
+- `GET /{id}/children` 某个类目的直接子类目
+- 商品列表 `GET /api/product/list?categoryId=xx` **传父类目会连子类目一起查**：传入的类目先逐层展开成 ID 列表再 `IN (...)`，
+  展开循环上界是层级上限 3，所以最多 2 次额外查询必然收敛，与树的宽度无关。只做精确匹配的话，传二级类目会得到空列表——
+  而真实电商的商品几乎全挂在三级
+
+`/api/merchant/category`（商户，类目维护）
+- `GET /` 本店类目、`POST /` 新增、`PUT /{id}` 改名、`PUT /{id}/status` 启用 / 停用
+- 类目表**没有逻辑删除**：删掉中间节点会让子树变孤儿，「删类目」的正确做法是停用
+
+`/api/review`（买家，商品评价）
+- `POST /` 提交评价，body `{"orderItemId":1,"rating":5,"content":"...","anonymous":false}`
+- 三条业务规则：只有 `COMPLETED` 的订单能评、**同一订单行只能评一次**、不能评别人的订单
+- 幂等靠 `uk_order_item` 唯一索引兜底，不是先查后判；并发 10 个请求只能成功 1 个
+- `GET /api/product/{id}/reviews?page=&size=` 分页查评价（匿名评价隐藏用户身份）
+
+`/api/recommend`（买家，商品推荐）
+- `GET /?limit=20&page=1` 我的推荐（`limit` 上限 50）
+- **离线算、在线读**：结果由定时任务预先生成并写进 `user_recommendation`，接口只做「查结果表 + 批量查商品」两次查询，
+  请求路径上不做任何聚合或相似度计算。如果请求时现算（查浏览 → 找相似 → 排序），热门用户一多就会把离线计算压进请求路径
+- 输入信号与权重：成交 3 > 收藏 2 > 浏览 1，取 `max` 不叠加（叠加会让「浏览过 5 件」压过「买过 1 件」，而浏览是最弱信号）
+- 每条推荐带 `reason` 枚举：`bought_same_category` / `favorited_same_category` / `browsed_same_category` / `hot`，可追溯到具体信号
+- **冷启动**：新用户没有个性化结果时兜底全站热销榜并标 `fallback=true`；热销榜是离线写好的（`user_id=0`），兜底同样是一次索引点查
+
 `/api/agent`（外部 Agent 服务调用，需 `X-Agent-Token`；**全部只读、全部 GET**，供下游 Python AI 服务建索引与查单）
 - `GET /health` 探活
 - `GET /activities?keyword=&limit=` 秒杀活动查询
@@ -194,6 +219,14 @@ trademall/
 - 订单超时：MQ 延时消息 + `OrderTimeoutFallbackScanner` 定时兜底扫描（依赖 `@EnableScheduling`）。
 - 缓存：活动逻辑过期 + 空值缓存 + 延迟双删（`cache` 模块与 `cache_sync_task` 表）。
 - 限流与黑名单：滑动窗口 Lua 脚本，超阈值临时封禁 IP。
+- **分类**：`product_category` 三级树，`parent_id=0` 表示一级（不用 NULL——NULL 参与不了索引等值匹配）。按类目筛选时先展开子树成 ID 列表再 `IN`，展开上界是层级上限所以必然收敛。
+- **评价与评分**：`product_review` 的 `uk_order_item` 保证一行一评。评分聚合把 `rating_sum` / `review_count` / `rating_avg` 写在**同一条条件 UPDATE** 里，结构上不存在「读出-算-写回」的丢更新窗口。**多存一列 `rating_sum`** 是因为只存 (均值, 条数) 时旧总分要用「旧均值 × 旧条数」反推，而旧均值已被取整，误差会随提交顺序漂移——穷举 456 组分数实测 21 组顺序敏感。存总分后均值恒等于 `FLOOR((总分 + 条数/2) / 条数)`，与顺序无关、与全量重算完全相等。
+- **物流轨迹**：`order_logistics_trace` 不存 `deleted`（轨迹是不可变事件流，写错应补一条更正）。**「只有已发货才能追加轨迹」写在 SQL 的 WHERE 里**（`INSERT ... SELECT ... WHERE status IN ('SHIPPED','COMPLETED')`），因为查与写之间订单可能被退款单改成 REFUNDED，只有 WHERE 能覆盖那一瞬间；Java 侧的判断只是给用户的友好报错。发货的快递公司与运单号**成对校验**，都空表示自送。
+- **收藏计数**：`INSERT IGNORE` 让唯一索引冲突安静返回 0 行，只有真的插进去（影响行数 1）才 `+1`；计数本身是原子读改写，减一带 `AND favorite_count > 0`。`favorite`/`unfavorite` **必须在一个事务里**——否则「A 插入成功 → B 删掉行 → A 才 +1」会让表里 0 行、计数却是 1，且不报任何异常。
+- **浏览记录**：同一用户同一商品只留一条，用 `ON DUPLICATE KEY UPDATE browse_time` 单条语句完成。**不用「先查后改」**：那是两段式，同一用户开两个标签页时两个请求都查到「没有」就都去 INSERT，有唯一索引则第二个抛异常（正常浏览变 500）。异步写入用有界队列 + 固定线程 + `AbortPolicy`，而不是 `@Async`（默认每任务一线程且无上限），队列满就丢这次足迹。
+- **订单状态推送**：SSE 而非 WebSocket（`AiController` 已用过 `SseEmitter`，同一套 MVC 出口不引新依赖；场景是单向推送）。**推送在事务提交之后**才发生，否则事务回滚了用户已收到「已发货」而没有回收手段。连接注销覆盖 `onCompletion`/`onTimeout`/`onError` 三个回调，列表空了用 `remove(key, value)` 而非 `remove(key)`——并发下另一个线程可能刚注册新连接。
+- **商家报表**：营业额只求和 `pay_amount` 且要求 `pay_time` 落在窗口内（未支付订单 `pay_time` 为 NULL 天然排除）；退款额单独一列，另给 `netAmount`；按 `GROUP BY DATE(pay_time)` 而非创建时间，否则「今天下单明天付款」会算错天。
+- **推荐**：见上面 `/api/recommend` 的口径。离线任务按 `user_id` 游标分批（每批 200），覆盖写用 upsert + 删掉榜的而不是「先全删再插」——先删会开一个「热销榜为空」的窗口，而热销榜正是兜底本身。
 - AI 对话由独立 Python 服务提供，Java 只做鉴权、限流、内部票据签发与降级（`/api/ai/chat` -> `X-Internal-Ticket` -> tradepilot `/chat` -> 大模型）；Java 侧不引任何大模型 SDK。
 - 商品搜索同一条链路（`/api/ai/search` -> `X-Internal-Ticket` -> tradepilot `/search` -> 商品目录 + 内存打分），但不经过大模型，所以读超时单独收短到 5s（`trademall.ai.search-read-timeout-millis`）：45s 是给推理留的，搜索卡 45s 只会白占 Tomcat 线程。失败一律 `R.fail(503)`，不用空列表冒充"没有匹配"。
 - MQ 消费指标（topic/group/result 三维）+ 四个死信监听器把消息标记 DEAD 并可人工重放。
@@ -232,7 +265,7 @@ trademall/
 
 ## 测试
 
-后端 609 个单元测试（`mvn -o test`，纯单测，不起 Spring 上下文、不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（42 个模块）。
+后端 656 个单元测试（`mvn -o test`，纯单测，不起 Spring 上下文、不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（42 个模块）。
 
 其中收藏数的并发正确性由三条不变量用例钉住：并发重复收藏 10 次只能有 1 行且计数只加 1；并发收藏+取消交错后计数恒等于真实行数；并发取消只成功一次且计数恰好回到 0（`FavoriteServiceTest`）。只 verify 一次 `increaseFavoriteCount` 证明不了这三条，所以那里用带真实并发语义的内存替身（`putIfAbsent` 模拟唯一索引、原子读改写模拟条件 UPDATE）跑真线程。
 
