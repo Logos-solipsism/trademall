@@ -34,8 +34,8 @@ cd web && npm run build
 
 ## 4. 数据库：schema.sql 是初始化脚本，不是迁移脚本
 
-- `server/src/main/resources/db/schema.sql` 只在 MySQL 容器**首次启动**时执行。
-- 对**已存在的库**，改 `CREATE TABLE` 不会生效，必须另附 `ALTER TABLE` 增量语句。
+- `server/src/main/resources/db/schema.sql` 只在 MySQL 容器**首次启动**时执行，是纯粹的新库初始化脚本：只含 `CREATE DATABASE`/`USE`/全部 22 张表的 `CREATE TABLE IF NOT EXISTS`，不得出现 `ALTER TABLE`。
+- 对**已存在的库**，改 `CREATE TABLE` 不会生效，必须手工按需执行 `server/src/main/resources/db/migrations.sql` 里的增量语句：该文件不在 `/docker-entrypoint-initdb.d` 中，不会自动执行；其中 `ALTER TABLE` 重复执行会报 `Duplicate column name`，按需挑选尚未执行过的语句。
 - 金额一律用「分」（`int`/`long`），**全程不出现 `double`/`float`**。
 
 ## 5. 金额与并发：这是本项目最容易出错的地方

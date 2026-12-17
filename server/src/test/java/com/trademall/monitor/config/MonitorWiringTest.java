@@ -60,4 +60,16 @@ class MonitorWiringTest {
         runner.withPropertyValues("trademall.monitor.enabled=false")
                 .run(context -> assertThat(context.getBean(MonitorProperties.class).isEnabled()).isFalse());
     }
+
+    @Test
+    @DisplayName("只加载真实配置类、不手工补 RestClient.Builder 时，WeComWebhookAlertChannel 仍能装配")
+    void weComChannelWiresWithoutManualRestClientBuilder() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(MonitorConfig.class, WeComWebhookAlertChannel.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(RestClient.Builder.class);
+                    assertThat(context).hasSingleBean(WeComWebhookAlertChannel.class);
+                });
+    }
 }

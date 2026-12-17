@@ -42,13 +42,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LogisticsFavoriteSchemaTest {
 
     private static final Path SCHEMA = Path.of("src/main/resources/db/schema.sql");
+    private static final Path MIGRATIONS = Path.of("src/main/resources/db/migrations.sql");
 
     private static String schema;
+
+    private static String migrations;
 
     @BeforeAll
     static void loadSchema() throws IOException {
         assertTrue(Files.exists(SCHEMA), "schema.sql 必须存在于 " + SCHEMA.toAbsolutePath());
         schema = Files.readString(SCHEMA, StandardCharsets.UTF_8);
+        assertTrue(Files.exists(MIGRATIONS), "migrations.sql 必须存在于 " + MIGRATIONS.toAbsolutePath());
+        migrations = Files.readString(MIGRATIONS, StandardCharsets.UTF_8);
     }
 
     @Test
@@ -123,11 +128,11 @@ class LogisticsFavoriteSchemaTest {
     }
 
     @Test
-    @DisplayName("增量迁移块：三张新表 + 三条新列都有对应的 ALTER/CREATE")
+    @DisplayName("migrations.sql 的增量迁移块：三张新表 + 三条新列都有对应的 ALTER/CREATE")
     void schemaHasIncrementalMigration() {
-        assertTrue(schema.contains("-- ============ 增量迁移"),
+        assertTrue(migrations.contains("-- ============ 增量迁移"),
                 "必须同时给出现有库用的 ALTER 语句，否则老库跑起来就缺列");
-        String tail = schema.substring(schema.indexOf("-- ============ 增量迁移"));
+        String tail = migrations.substring(migrations.indexOf("-- ============ 增量迁移"));
         assertTrue(tail.contains("ADD COLUMN express_company"), "增量块缺少 express_company");
         assertTrue(tail.contains("ADD COLUMN tracking_no"), "增量块缺少 tracking_no");
         assertTrue(tail.contains("ADD COLUMN favorite_count"), "增量块缺少 favorite_count");

@@ -61,7 +61,35 @@
 
 ## 📸 截图
 
-<p align="center"><em>截图待补：本地跑起 docker-compose + server + web 后可补（当前仓库没有提交任何 png/jpg 截图）</em></p>
+> 以下全部是本地真实运行的页面截图：Docker Compose 起 MySQL / Redis / RocketMQ，后端 `java -jar`，前端 Vite dev server，浏览器 1440×900 @2x 截图。不是设计稿，也没有任何后期拼贴。
+
+**登录页** — 手机号 + 密码登录，BCrypt 校验后签发 JWT；未登录访问非 `public` 路由跳回这里
+
+<p align="center"><img src="docs/screenshots/trademall-01-login.png" width="900"></p>
+
+**抢购专区** — 秒杀活动列表，按开始时间分区展示；每张卡片带状态角标与倒计时
+
+<p align="center"><img src="docs/screenshots/trademall-02-activities.png" width="900"></p>
+
+**活动详情** — 单场活动详情页；「剩余库存 20 / 20 · 库存由 Redis 原子扣减」实时读 Redis 计数
+
+<p align="center"><img src="docs/screenshots/trademall-03-activity-detail.png" width="900"></p>
+
+**商品列表** — 普通多规格商品列表（共 6 件在售），支持按分类与关键词筛选
+
+<p align="center"><img src="docs/screenshots/trademall-04-products.png" width="900"></p>
+
+**AI 导购** — `/api/ai/chat` 流式回答，走 Java 签 `X-Internal-Ticket` 转发到独立 Python 服务；底部「来源」胶囊由工具实际返回的商品生成
+
+<p align="center"><img src="docs/screenshots/trademall-05-ai-chat.png" width="900"></p>
+
+**AI 搜索** — `/api/ai/search` 语义检索「降噪耳机」返回 3 条；上游失败时整页报 503 而不是空列表
+
+<p align="center"><img src="docs/screenshots/trademall-06-ai-search.png" width="900"></p>
+
+**商家后台** — 仅 `MERCHANT` 角色可进；活动与商品管理入口
+
+<p align="center"><img src="docs/screenshots/trademall-07-merchant.png" width="900"></p>
 
 ## 🧩 功能总览
 
@@ -182,7 +210,7 @@ Java 后端（Spring Boot :18090）
 
 - **Vue 前端**：开发服务器端口 5274，`/api` 代理到 `http://localhost:18090`（见 `web/vite.config.js`）；没有 Nginx 环节。
 - **Java 后端**：Spring Boot，默认端口 18090（`SERVER_PORT` 可覆盖），统一提供 `/api/**` 与两个 SSE 出口（订单状态、AI 流式对话）。
-- **MySQL**：默认 `localhost:13307`（docker-compose 映射到容器 3306），库名 `trademall`，首次启动由 `schema.sql` / `data.sql` 初始化。
+- **MySQL**：默认 `localhost:13307`（docker-compose 映射到容器 3306），库名 `trademall`，首次启动由 `schema.sql`（22 张表）/ `data.sql` 初始化；已有库的增量迁移见 `server/src/main/resources/db/migrations.sql`（手工按需执行）。
 - **Redis**：默认 `localhost:6380`（映射到容器 6379），用于活动缓存、秒杀库存 Lua、限流与黑名单。
 - **RocketMQ**：name server 9877（容器 9876），broker 10912，dashboard 8181；承载异步下单、超时关单、缓存删除补偿与消费日志。
 - **Python Agent 服务**：默认 `http://127.0.0.1:8010`（`AI_SERVICE_BASE_URL`）。`/api/ai/**` 是 Java 带 `X-Internal-Ticket` 调 Python，再由 Python 调大模型；`/api/agent/**` 方向相反，是 Python 带 `X-Agent-Token` 调 Java 的只读查询接口（`AgentAuthInterceptor` 校验），不经过内部票据。
@@ -218,7 +246,7 @@ cd web && npm install && npm run dev
 
 `JWT_SECRET`、`AGENT_SERVICE_TOKEN`、`AGENT_INTERNAL_SECRET` 都没有默认值：`JWT_SECRET` 为空时登录签不出 token；`AGENT_SERVICE_TOKEN` 为空时 `/api/agent/**` 全部返回 401（fail-closed）；`AGENT_INTERNAL_SECRET` 为空时 Java 拒绝签发内部票据，`/api/ai/**` 无法转发到 Python 服务。其余变量见「环境变量」一节。
 
-数据库由 `server/src/main/resources/db/schema.sql` 与 `data.sql` 在 MySQL 容器首次启动时自动初始化。
+数据库由 `server/src/main/resources/db/schema.sql`（新库一次建好全部 22 张表）与 `data.sql` 在 MySQL 容器首次启动时自动初始化。已有库需要补列/补表时，手工按需执行 `server/src/main/resources/db/migrations.sql`：该文件不在 `/docker-entrypoint-initdb.d` 中，不会自动执行；其中 `ALTER TABLE` 重复执行会报 `Duplicate column name`，按需挑选尚未执行过的语句。
 
 > 接口文档：升级到 Spring Boot 4 后 Knife4j 没有对应版本，改用官方 springdoc-openapi。
 > 文档页由 Knife4j 的 `/doc.html` 变为 `/swagger-ui.html`，原始 OpenAPI JSON 在 `/v3/api-docs`。
@@ -233,7 +261,7 @@ cd server && mvn -o test
 cd web && npm run build
 ```
 
-后端实测 664 个单元测试通过（`mvn -o test`，72 个测试文件 / 72 个 surefire XML 报告，0 失败、0 错误、0 跳过；绝大多数是纯 JUnit 5 + Mockito，另有 2 个 `@SpringBootTest` 文件：`OpenApiDocumentTest` 与 `AgentHttpContractTest`，均不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（44 个模块，实测）。
+后端实测 666 个单元测试通过（`mvn -o test`，72 个测试文件 / 72 个 surefire XML 报告，0 失败、0 错误、0 跳过；绝大多数是纯 JUnit 5 + Mockito，另有 2 个 `@SpringBootTest` 文件：`OpenApiDocumentTest` 与 `AgentHttpContractTest`，均不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（44 个模块，实测）。
 
 其中收藏数的并发正确性由三条不变量用例钉住：并发重复收藏 10 次只能有 1 行且计数只加 1；并发收藏+取消交错后计数恒等于真实行数；并发取消只成功一次且计数恰好回到 0（`FavoriteServiceTest`）。只 verify 一次 `increaseFavoriteCount` 证明不了这三条，所以那里用带真实并发语义的内存替身（`putIfAbsent` 模拟唯一索引、原子读改写模拟条件 UPDATE）跑真线程。
 
@@ -283,7 +311,7 @@ trademall/
 | `deploy/broker.conf` | RocketMQ Broker 配置：`brokerIP1 = 127.0.0.1`、`listenPort = 10912`、`namesrvAddr = rocketmq-namesrv:9876` 等，供 docker-compose 挂载。 |
 | `deploy/mysql-client.cnf` | MySQL 客户端 utf8mb4 字符集配置，容器 entrypoint 会以 0644 复制到 `/etc/mysql/conf.d/charset.cnf`，避免初始化数据中文双重编码。 |
 
-除以上文件外，仓库暂无其他脚本工具（数据库初始化 SQL 在 `server/src/main/resources/db/`，由 docker-compose 首次启动时执行）。
+除以上文件外，仓库暂无其他脚本工具（数据库初始化 SQL `schema.sql` / `data.sql` 在 `server/src/main/resources/db/`，由 docker-compose 首次启动时执行；`migrations.sql` 是给已有库手工按需执行的增量迁移脚本，不参与首次初始化）。
 
 ## 🗄 数据模型
 
@@ -324,7 +352,7 @@ docker-compose up -d
 
 | 服务 | 镜像 | 宿主机端口 → 容器端口 | 说明 |
 | --- | --- | --- | --- |
-| `mysql` | `mysql:8.0` | `13307 → 3306` | 库名 `trademall`；首次启动执行 `schema.sql`（01）与 `data.sql`（02）；字符集 MySQL 服务端 `utf8mb4` + 客户端配置 `deploy/mysql-client.cnf` |
+| `mysql` | `mysql:8.0` | `13307 → 3306` | 库名 `trademall`；首次启动执行 `schema.sql`（01，建好 22 张表）与 `data.sql`（02）；`migrations.sql` 不挂载、不自动执行，已有库手工按需执行；字符集 MySQL 服务端 `utf8mb4` + 客户端配置 `deploy/mysql-client.cnf` |
 | `redis` | `redis:7.2` | `6380 → 6379` | 活动缓存、秒杀库存 Lua、限流与黑名单；`appendonly yes`，需要密码（见 compose） |
 | `rocketmq-namesrv` | `apache/rocketmq:5.1.4` | `9877 → 9876` | RocketMQ NameServer |
 | `rocketmq-broker` | `apache/rocketmq:5.1.4` | `10912 → 10912`（listenPort）、`10913 → 10909`（HA 备用） | Broker；挂载 `deploy/broker.conf`，`namesrvAddr = rocketmq-namesrv:9876`；数据卷 `rocketmq-store` |
@@ -332,7 +360,7 @@ docker-compose up -d
 
 数据卷：`mysql-data`、`redis-data`、`rocketmq-store`。
 
-> **注意：`server/src/main/resources/db/schema.sql` 是初始化脚本，不是迁移脚本。** 它（以及 `data.sql`）只在 MySQL 容器**首次启动**、数据卷为空时由 `/docker-entrypoint-initdb.d/` 执行。对**已存在的库**，改 `CREATE TABLE` 不会生效，必须另附 `ALTER TABLE` 增量语句（见 AGENTS.md 第 4 条）。若本地已有数据，不要用 `docker-compose down -v` 清理数据卷。
+> **注意：`server/src/main/resources/db/schema.sql` 是初始化脚本，不是迁移脚本。** 它（以及 `data.sql`）只在 MySQL 容器**首次启动**、数据卷为空时由 `/docker-entrypoint-initdb.d/` 执行，新库一次建好全部 22 张表，不含任何 `ALTER TABLE`。对**已存在的库**，改 `CREATE TABLE` 不会生效，必须手工按需执行 `server/src/main/resources/db/migrations.sql`（见 AGENTS.md 第 4 条）。该文件不在 `/docker-entrypoint-initdb.d` 中，不会自动执行；其中的 `ALTER TABLE` 重复执行会报 `Duplicate column name`，按需挑选尚未执行过的语句。若本地已有数据，不要用 `docker-compose down -v` 清理数据卷。
 
 `deploy/mysql-client.cnf` 挂载到容器内 `/opt/trademall-client.cnf`，entrypoint 以 0644 复制到 `/etc/mysql/conf.d/charset.cnf` 后再启动 mysqld，避免 Windows bind mount 权限 777 导致 MySQL 忽略配置。
 
@@ -607,7 +635,6 @@ docker-compose up -d
 - [ ] 接入真实快递公司 API（当前物流轨迹由商户手工追加）。
 - [ ] 多店铺自动拆单（当前一单只属于一个店铺，购物车含多个店铺商品时直接拒绝）。
 - [ ] 部分退款按行分摊运费 / 退部分运费（当前仅整单商品退完且未发货时整笔退回）。
-- [ ] 补充本地运行截图（当前仓库没有提交任何 png/jpg 截图）。
 
 ## 🙏 致谢
 

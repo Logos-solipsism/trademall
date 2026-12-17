@@ -37,13 +37,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RecommendationSchemaTest {
 
     private static final Path SCHEMA = Path.of("src/main/resources/db/schema.sql");
+    private static final Path MIGRATIONS = Path.of("src/main/resources/db/migrations.sql");
 
     private static String schema;
+
+    private static String migrations;
 
     @BeforeAll
     static void loadSchema() throws IOException {
         assertTrue(Files.exists(SCHEMA), "schema.sql 必须存在于 " + SCHEMA.toAbsolutePath());
         schema = Files.readString(SCHEMA, StandardCharsets.UTF_8);
+        assertTrue(Files.exists(MIGRATIONS), "migrations.sql 必须存在于 " + MIGRATIONS.toAbsolutePath());
+        migrations = Files.readString(MIGRATIONS, StandardCharsets.UTF_8);
     }
 
     @Test
@@ -101,15 +106,24 @@ class RecommendationSchemaTest {
     }
 
     @Test
-    @DisplayName("增量迁移块：老库靠末尾的 CREATE TABLE 建出新表，注释说明了 user_id=0 的含义")
+    @DisplayName("migrations.sql 的增量迁移块：老库靠末尾的 CREATE TABLE 建出新表，注释说明了 user_id=0 的含义")
     void schemaHasIncrementalMigrationWithHotUserNote() {
-        assertTrue(schema.contains("-- ============ 增量迁移"),
+        assertTrue(migrations.contains("-- ============ 增量迁移"),
                 "必须同时给出现有库用的增量语句，否则老库跑起来就缺表");
-        String tail = schema.substring(schema.indexOf("-- ============ 增量迁移"));
+        String tail = migrations.substring(migrations.indexOf("-- ============ 增量迁移"));
         assertTrue(tail.contains("CREATE TABLE IF NOT EXISTS user_recommendation"),
                 "增量块缺少 user_recommendation 建表");
         assertTrue(tail.contains("user_id = 0"),
                 "增量块必须写明 user_id=0 是热销榜保留值：不写的话没人知道那一行是干嘛的");
+    }
+
+    @Test
+    @DisplayName("回归：schema.sql 只做新库初始化，不含 ALTER TABLE，且直接建好 user_recommendation")
+    void schemaIsPureInitializationWithoutAlter() {
+        assertFalse(schema.contains("ALTER TABLE"),
+                "schema.sql 是首次初始化脚本：混入 ALTER TABLE 会让新库重复加列（1060），docker entrypoint 中断、data.sql 不执行");
+        assertTrue(schema.contains("CREATE TABLE IF NOT EXISTS user_recommendation"),
+                "新库必须由 schema.sql 直接建出全部 22 张表，包括 user_recommendation");
     }
 
     @Test
