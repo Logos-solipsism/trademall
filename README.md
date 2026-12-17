@@ -62,6 +62,8 @@
 ## 📸 截图
 
 > 以下全部是本地真实运行的页面截图：Docker Compose 起 MySQL / Redis / RocketMQ，后端 `java -jar`，前端 Vite dev server，浏览器 1440×900 @2x 截图。不是设计稿，也没有任何后期拼贴。
+>
+> 界面是「极简高级白」：白底 + 1px 发丝边框，卡片默认无阴影（仅 hover 浮起），正文与主按钮用墨黑，陶土红只留给倒计时与价格紧迫；13 个页面共用 `web/src/styles.css` 一套设计 token，不依赖任何 UI 组件库。
 
 **登录页** — 手机号 + 密码登录，BCrypt 校验后签发 JWT；未登录访问非 `public` 路由跳回这里
 
