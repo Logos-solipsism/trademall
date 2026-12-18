@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { request, refreshCartCount } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import { fen2yuan, clampQuantity } from '../utils'
 
 const route = useRoute()
@@ -152,12 +153,12 @@ function goCart() {
     <div v-else class="detail-grid">
       <div class="card">
         <div class="cover detail-cover" :style="{ backgroundColor: product.coverColor || '#4f7cff' }">
-          <span class="cover-text">{{ product.title }}</span>
+          <ProductGlyph :title="product.title" :size="96" />
         </div>
         <div class="card-pad">
           <div class="info-list">
-            <span class="info-item">商品编号：<b class="mono">{{ product.id }}</b></span>
-            <span class="info-item">在售规格：<b>{{ skus.length }}</b> 种</span>
+            <span class="info-item"><em>商品编号</em><b class="mono">{{ product.id }}</b></span>
+            <span class="info-item"><em>在售规格</em><b>{{ skus.length }} 种</b></span>
           </div>
         </div>
       </div>

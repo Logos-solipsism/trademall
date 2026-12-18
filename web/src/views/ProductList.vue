@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { request } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import { fen2yuan } from '../utils'
 
 const router = useRouter()
@@ -66,7 +67,7 @@ function goDetail(item) {
         @click="goDetail(item)"
       >
         <div class="cover" :style="{ backgroundColor: item.coverColor || '#4f7cff' }">
-          <span class="cover-text">{{ item.title }}</span>
+          <ProductGlyph :title="item.title" :size="56" />
         </div>
 
         <div class="card-pad">
@@ -81,7 +82,7 @@ function goDetail(item) {
 
           <div class="card-foot">
             <span class="fs-13 text-3">选择规格后加入购物车</span>
-            <span class="badge badge-blue">在售</span>
+            <span class="link">选购 →</span>
           </div>
         </div>
       </article>

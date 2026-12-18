@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { request } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import {
   fen2yuan,
   yuan2fen,
@@ -289,31 +290,35 @@ function remainText(activity) {
     <section class="merchant-section">
       <h2 class="section-title">商品管理</h2>
       <div class="merchant-grid">
-        <div class="card card-pad">
-          <h3 class="section-title">创建商品</h3>
-          <div class="field">
-            <label>商品标题</label>
-            <input v-model="productForm.title" class="input" type="text" placeholder="例如：无线蓝牙耳机 Pro" />
+        <div class="card">
+          <div class="card-head">
+            <span>创建商品</span>
           </div>
-          <div class="field">
-            <label>商品描述</label>
-            <textarea v-model="productForm.description" class="textarea" placeholder="一句话描述卖点"></textarea>
-          </div>
-          <div class="field">
-            <label>原价（元）</label>
-            <input v-model="productForm.originPriceYuan" class="input" type="number" min="0" step="0.01" placeholder="例如：299.00" />
-          </div>
-          <div class="field">
-            <label>卡片主题色</label>
-            <div class="input-with-color">
-              <input v-model="productForm.coverColor" class="input input-color" type="color" />
-              <input v-model="productForm.coverColor" class="input" type="text" placeholder="#4f7cff" />
+          <div class="card-pad">
+            <div class="field">
+              <label>商品标题</label>
+              <input v-model="productForm.title" class="input" type="text" placeholder="例如：无线蓝牙耳机 Pro" />
             </div>
-            <p class="form-tip">该颜色会用作商品卡片的色块</p>
+            <div class="field">
+              <label>商品描述</label>
+              <textarea v-model="productForm.description" class="textarea" placeholder="一句话描述卖点"></textarea>
+            </div>
+            <div class="field">
+              <label>原价（元）</label>
+              <input v-model="productForm.originPriceYuan" class="input" type="number" min="0" step="0.01" placeholder="例如：299.00" />
+            </div>
+            <div class="field">
+              <label>卡片主题色</label>
+              <div class="input-with-color">
+                <input v-model="productForm.coverColor" class="input input-color" type="color" />
+                <input v-model="productForm.coverColor" class="input" type="text" placeholder="#4f7cff" />
+              </div>
+              <p class="form-tip">该颜色会用作商品卡片的色块</p>
+            </div>
+            <button class="btn btn-primary btn-block" type="button" :disabled="creatingProduct" @click="createProduct">
+              {{ creatingProduct ? '提交中…' : '创建商品' }}
+            </button>
           </div>
-          <button class="btn btn-primary btn-block" type="button" :disabled="creatingProduct" @click="createProduct">
-            {{ creatingProduct ? '提交中…' : '创建商品' }}
-          </button>
         </div>
 
         <div class="card">
@@ -323,7 +328,9 @@ function remainText(activity) {
           </div>
           <div v-if="products.length === 0" class="empty">还没有商品，先在左侧创建一个</div>
           <div v-for="p in products" :key="p.id" class="list-row">
-            <span class="swatch" :style="{ backgroundColor: p.coverColor || '#4f7cff' }"></span>
+            <span class="swatch" :style="{ backgroundColor: p.coverColor || '#4f7cff' }">
+              <ProductGlyph :title="p.title" :size="16" />
+            </span>
             <div class="list-row-main">
               <div class="list-row-title">{{ p.title }}</div>
               <div class="list-row-sub">{{ p.description || '暂无描述' }}</div>
@@ -341,46 +348,50 @@ function remainText(activity) {
     <section class="merchant-section">
       <h2 class="section-title">活动管理</h2>
       <div class="merchant-grid">
-        <div class="card card-pad">
-          <h3 class="section-title">创建抢购活动</h3>
-          <div class="field">
-            <label>选择商品</label>
-            <select v-model="activityForm.productId" class="select">
-              <option value="">请选择商品</option>
-              <option v-for="p in products" :key="p.id" :value="p.id">{{ p.title }}</option>
-            </select>
+        <div class="card">
+          <div class="card-head">
+            <span>创建抢购活动</span>
           </div>
-          <div class="field">
-            <label>活动标题</label>
-            <input v-model="activityForm.title" class="input" type="text" placeholder="例如：耳机狂欢场 · 限时抢购" />
-          </div>
-          <div class="form-row">
+          <div class="card-pad">
             <div class="field">
-              <label>抢购价（元）</label>
-              <input v-model="activityForm.flashPriceYuan" class="input" type="number" min="0" step="0.01" placeholder="9.90" />
+              <label>选择商品</label>
+              <select v-model="activityForm.productId" class="select">
+                <option value="">请选择商品</option>
+                <option v-for="p in products" :key="p.id" :value="p.id">{{ p.title }}</option>
+              </select>
             </div>
             <div class="field">
-              <label>活动总库存</label>
-              <input v-model="activityForm.totalStock" class="input" type="number" min="1" step="1" />
+              <label>活动标题</label>
+              <input v-model="activityForm.title" class="input" type="text" placeholder="例如：耳机狂欢场 · 限时抢购" />
             </div>
-          </div>
-          <div class="field">
-            <label>每人限购（件）</label>
-            <input v-model="activityForm.limitPerUser" class="input" type="number" min="1" step="1" />
-          </div>
-          <div class="form-row">
+            <div class="form-row">
+              <div class="field">
+                <label>抢购价（元）</label>
+                <input v-model="activityForm.flashPriceYuan" class="input" type="number" min="0" step="0.01" placeholder="9.90" />
+              </div>
+              <div class="field">
+                <label>活动总库存</label>
+                <input v-model="activityForm.totalStock" class="input" type="number" min="1" step="1" />
+              </div>
+            </div>
             <div class="field">
-              <label>开始时间</label>
-              <input v-model="activityForm.startTime" class="input" type="datetime-local" />
+              <label>每人限购（件）</label>
+              <input v-model="activityForm.limitPerUser" class="input" type="number" min="1" step="1" />
             </div>
-            <div class="field">
-              <label>结束时间</label>
-              <input v-model="activityForm.endTime" class="input" type="datetime-local" />
+            <div class="form-row">
+              <div class="field">
+                <label>开始时间</label>
+                <input v-model="activityForm.startTime" class="input" type="datetime-local" />
+              </div>
+              <div class="field">
+                <label>结束时间</label>
+                <input v-model="activityForm.endTime" class="input" type="datetime-local" />
+              </div>
             </div>
+            <button class="btn btn-primary btn-block" type="button" :disabled="creatingActivity" @click="createActivity">
+              {{ creatingActivity ? '提交中…' : '发布活动' }}
+            </button>
           </div>
-          <button class="btn btn-primary btn-block" type="button" :disabled="creatingActivity" @click="createActivity">
-            {{ creatingActivity ? '提交中…' : '发布活动' }}
-          </button>
         </div>
 
         <div class="card">
@@ -392,7 +403,9 @@ function remainText(activity) {
 
           <template v-for="a in activities" :key="a.id">
             <div class="list-row">
-              <span class="swatch" :style="{ backgroundColor: a.coverColor || '#4f7cff' }"></span>
+              <span class="swatch" :style="{ backgroundColor: a.coverColor || '#4f7cff' }">
+                <ProductGlyph :title="a.productTitle" :size="16" />
+              </span>
               <div class="list-row-main">
                 <div class="list-row-title">
                   {{ a.title }}

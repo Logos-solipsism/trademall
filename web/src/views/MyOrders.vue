@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import TradeOrders from './trade/TradeOrders.vue'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import { request } from '../api'
 import {
   fen2yuan,
@@ -197,7 +198,7 @@ async function pay(order) {
       <div v-else class="card">
         <div v-for="order in filtered" :key="order.orderNo" class="order-item">
           <div class="cover order-cover" :style="{ backgroundColor: order.coverColor || '#4f7cff' }">
-            <span>{{ order.productTitle }}</span>
+            <ProductGlyph :title="order.productTitle" :size="22" />
           </div>
 
           <div class="order-main">

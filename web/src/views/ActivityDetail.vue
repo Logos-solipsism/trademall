@@ -2,10 +2,12 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { request } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import {
   fen2yuan,
   parseTime,
   formatHMS,
+  formatMinute,
   activityPhase,
   stockPercent,
   orderStatusText,
@@ -273,7 +275,7 @@ async function pay() {
   <div class="page">
     <div class="page-head">
       <div>
-        <router-link class="btn btn-sm" to="/activities">← 返回抢购专区</router-link>
+        <router-link class="btn" to="/activities">← 返回抢购专区</router-link>
       </div>
       <div v-if="detail" class="fs-13 text-3">活动编号 #{{ detail.id }}</div>
     </div>
@@ -287,7 +289,7 @@ async function pay() {
       <!-- 左侧：商品色块 -->
       <div class="card">
         <div class="cover detail-cover" :style="{ backgroundColor: detail.coverColor || '#4f7cff' }">
-          <span class="cover-text">{{ detail.productTitle }}</span>
+          <ProductGlyph :title="detail.productTitle" :size="96" />
         </div>
         <div class="card-pad">
           <div class="stock-line">
@@ -316,10 +318,10 @@ async function pay() {
         <p class="page-sub">{{ detail.description || '限时抢购，先到先得' }}</p>
 
         <div class="info-list">
-          <span class="info-item">商品：<b>{{ detail.productTitle }}</b></span>
-          <span class="info-item">每人限购：<b>{{ detail.limitPerUser }} 件</b></span>
-          <span class="info-item">开始时间：<b>{{ detail.startTime }}</b></span>
-          <span class="info-item">结束时间：<b>{{ detail.endTime }}</b></span>
+          <span class="info-item"><em>商品</em><b>{{ detail.productTitle }}</b></span>
+          <span class="info-item"><em>每人限购</em><b>{{ detail.limitPerUser }} 件</b></span>
+          <span class="info-item"><em>开始时间</em><b>{{ formatMinute(detail.startTime) }}</b></span>
+          <span class="info-item"><em>结束时间</em><b>{{ formatMinute(detail.endTime) }}</b></span>
         </div>
 
         <div class="buy-panel">
@@ -328,7 +330,7 @@ async function pay() {
             <span class="price-origin">原价 ￥{{ fen2yuan(detail.originPrice) }}</span>
           </div>
 
-          <div class="countdown-box">
+          <div v-if="phase !== 'ENDED'" class="countdown-box">
             <span class="label">{{ phase === 'NOT_START' ? '距活动开始' : '距活动结束' }}</span>
             <span class="value" :class="{ urgent: phase === 'RUNNING' }">{{ activityCountdown }}</span>
           </div>

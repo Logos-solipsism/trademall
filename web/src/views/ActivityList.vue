@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { request } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import {
   fen2yuan,
   parseTime,
@@ -118,7 +119,7 @@ function goDetail(activity) {
       />
       <button class="btn btn-primary" type="button" :disabled="loading" @click="load">搜索</button>
       <button class="btn" type="button" :disabled="loading" @click="reset">重置</button>
-      <span class="fs-13 text-3">共 {{ list.length }} 场活动</span>
+      <span class="fs-13 text-3 toolbar-count">共 {{ list.length }} 场活动</span>
     </div>
 
     <div v-if="error" class="alert alert-error">{{ error }}</div>
@@ -139,18 +140,20 @@ function goDetail(activity) {
         v-for="item in list"
         :key="item.id"
         class="card activity-card"
+        :class="{ 'is-ended': phaseOf(item) === 'ENDED' }"
         @click="goDetail(item)"
       >
         <div class="cover" :style="{ backgroundColor: item.coverColor || '#4f7cff' }">
-          <span class="cover-badge">{{ phaseText(item) }}</span>
-          <span class="cover-text">{{ item.productTitle }}</span>
+          <ProductGlyph :title="item.productTitle" :size="56" />
         </div>
 
         <div class="card-pad">
           <h3 class="activity-name">{{ item.title }}</h3>
 
           <div class="price-row">
-            <span class="price price-md"><span class="price-symbol">￥</span>{{ fen2yuan(item.flashPrice) }}</span>
+            <span class="price price-md" :class="{ 'price-accent': phaseOf(item) === 'RUNNING' }">
+              <span class="price-symbol">￥</span>{{ fen2yuan(item.flashPrice) }}
+            </span>
             <span class="price-origin">￥{{ fen2yuan(item.originPrice) }}</span>
           </div>
 
@@ -172,7 +175,7 @@ function goDetail(activity) {
           </div>
 
           <div class="card-foot">
-            <span class="countdown">{{ countdownText(item) }}</span>
+            <span class="countdown" :class="{ urgent: phaseOf(item) === 'RUNNING' }">{{ countdownText(item) }}</span>
             <span class="badge" :class="phaseBadge(item)">{{ phaseText(item) }}</span>
           </div>
         </div>

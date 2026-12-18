@@ -63,7 +63,7 @@
 
 > 以下全部是本地真实运行的页面截图：Docker Compose 起 MySQL / Redis / RocketMQ，后端 `java -jar`，前端 Vite dev server，浏览器 1440×900 @2x 截图。不是设计稿，也没有任何后期拼贴。
 >
-> 界面是「极简高级白」：白底 + 1px 发丝边框，卡片默认无阴影（仅 hover 浮起），正文与主按钮用墨黑，陶土红只留给倒计时与价格紧迫；13 个页面共用 `web/src/styles.css` 一套设计 token，不依赖任何 UI 组件库。
+> 界面是「极简高级白」：白底 + 1px 发丝边框 + 一层极浅的常驻卡片投影，hover 时浮起；正文与主按钮用墨黑，陶土红只留给倒计时与价格紧迫；13 个页面共用 `web/src/styles.css` 一套设计 token，不依赖任何 UI 组件库。
 
 **登录页** — 手机号 + 密码登录，BCrypt 校验后签发 JWT；未登录访问非 `public` 路由跳回这里
 
@@ -73,7 +73,7 @@
 
 <p align="center"><img src="docs/screenshots/trademall-02-activities.png" width="900"></p>
 
-**活动详情** — 单场活动详情页；「剩余库存 20 / 20 · 库存由 Redis 原子扣减」实时读 Redis 计数
+**活动详情** — 单场活动详情页（已结束的 9004 场次）；「剩余库存 0 / 20 · 库存由 Redis 原子扣减」实时读 Redis 计数，Redis 无 key 时回退数据库 `available_stock`
 
 <p align="center"><img src="docs/screenshots/trademall-03-activity-detail.png" width="900"></p>
 
@@ -85,7 +85,7 @@
 
 <p align="center"><img src="docs/screenshots/trademall-05-ai-chat.png" width="900"></p>
 
-**AI 搜索** — `/api/ai/search` 语义检索「降噪耳机」返回 3 条；上游失败时整页报 503 而不是空列表
+**AI 搜索** — `/api/ai/search` 语义检索「降噪耳机」返回 6 条（目录全量，按相关度排序）；上游失败时整页报 503 而不是空列表
 
 <p align="center"><img src="docs/screenshots/trademall-06-ai-search.png" width="900"></p>
 
@@ -263,7 +263,7 @@ cd server && mvn -o test
 cd web && npm run build
 ```
 
-后端实测 666 个单元测试通过（`mvn -o test`，72 个测试文件 / 72 个 surefire XML 报告，0 失败、0 错误、0 跳过；绝大多数是纯 JUnit 5 + Mockito，另有 2 个 `@SpringBootTest` 文件：`OpenApiDocumentTest` 与 `AgentHttpContractTest`，均不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（44 个模块，实测）。
+后端实测 667 个单元测试通过（`mvn -o test`，72 个测试文件 / 72 个 surefire XML 报告，0 失败、0 错误、0 跳过；绝大多数是纯 JUnit 5 + Mockito，另有 2 个 `@SpringBootTest` 文件：`OpenApiDocumentTest` 与 `AgentHttpContractTest`，均不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（45 个模块，实测）。
 
 其中收藏数的并发正确性由三条不变量用例钉住：并发重复收藏 10 次只能有 1 行且计数只加 1；并发收藏+取消交错后计数恒等于真实行数；并发取消只成功一次且计数恰好回到 0（`FavoriteServiceTest`）。只 verify 一次 `increaseFavoriteCount` 证明不了这三条，所以那里用带真实并发语义的内存替身（`putIfAbsent` 模拟唯一索引、原子读改写模拟条件 UPDATE）跑真线程。
 

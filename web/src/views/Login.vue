@@ -78,11 +78,29 @@ async function submit() {
 
 <template>
   <div class="login-wrap">
+    <div class="login-top">
+      <span class="logo">TradeMall<span class="logo-sub">限时抢购</span></span>
+    </div>
+
     <div class="login-card">
-      <div class="login-brand">
-        <h1>TradeMall 限时抢购</h1>
-        <p>Redis 原子扣减 · 消息队列削峰 · 限时秒杀</p>
-      </div>
+      <aside class="login-aside">
+        <div>
+          <p class="login-aside-eyebrow">TradeMall</p>
+          <h1>限时抢购，<br />先到先得。</h1>
+          <p class="login-aside-sub">库存由 Redis 原子扣减、下单走消息队列削峰，每一场活动都有实时剩余量。</p>
+        </div>
+        <ul class="login-aside-list">
+          <li>Redis Lua 原子扣库存</li>
+          <li>一人一单 · 未支付自动关单</li>
+          <li>AI 导购按在售商品回答</li>
+        </ul>
+      </aside>
+
+      <div class="login-form">
+        <div class="login-brand">
+          <h2>登录 / 注册</h2>
+          <p>注册后即为买家账号</p>
+        </div>
 
       <div class="login-tabs">
         <button type="button" :class="{ active: mode === 'login' }" @click="switchMode('login')">登录</button>
@@ -115,8 +133,9 @@ async function submit() {
         </button>
       </form>
 
-      <div class="login-foot">
-        注册后即为买家账号（参与抢购）；商家账号由演示数据预置，用 13811110001 / 123456 登录可发布商品与活动
+      <p class="login-foot">
+        商家账号由演示数据预置：13811110001 / 123456，可登录发布商品与活动
+      </p>
       </div>
     </div>
   </div>

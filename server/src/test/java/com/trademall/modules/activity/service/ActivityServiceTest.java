@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -77,6 +79,27 @@ class ActivityServiceTest {
         // 已售 = 100 − 37 = 63，所以新可用 = 80 − 63 = 17（而不是保持 37）
         assertEquals(17, saved.getAvailableStock());
         verify(stockService).resetStock(9001L, 17, 80);
+    }
+
+    @Test
+    @DisplayName("详情在 Redis 未预热时回退数据库可用库存，而不是总库存")
+    void detailFallsBackToDbAvailableStock() {
+        // 活动 9004 这种已结束的场次从未预热过 Redis：列表回退 available_stock 显示 0/20，
+        // 详情曾用 totalStock 兜底显示 20/20 —— 同一个活动两个页面互相打架。
+        when(activityMapper.selectById(9001L)).thenReturn(activity(20, 0));
+        ActivityCacheVO cached = new ActivityCacheVO(9001L, 9001L, 9001L, "测试活动", "测试商品", "描述",
+                9900, 15900, "#4f7cff", 20, 1,
+                "2026-01-01T00:00:00", "2026-01-02T00:00:00", 1);
+        RedisCacheClient cacheClient = mock(RedisCacheClient.class);
+        when(cacheClient.<ActivityCacheVO>getWithLogicExpire(anyString(), eq(ActivityCacheVO.class), anyLong(), any()))
+                .thenReturn(cached);
+        when(stockService.currentStock(eq(9001L), anyInt())).thenReturn(0);
+        ActivityService service = new ActivityService(activityMapper, mock(ProductMapper.class),
+                cacheClient, cacheEvictService, stockService);
+
+        assertEquals(0, service.detail(9001L).get("remainingStock"));
+        verify(stockService).currentStock(9001L, 0);
+        verify(stockService, never()).currentStock(9001L, 20);
     }
 
     @Test

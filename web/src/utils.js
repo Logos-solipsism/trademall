@@ -78,6 +78,15 @@ export function formatDateTime(ms) {
   )
 }
 
+/** 后端时间字符串 → "YYYY-MM-DD HH:mm"（列表/详情里给人看的短格式） */
+export function formatMinute(str) {
+  const ms = parseTime(str)
+  if (!isFinite(ms)) {
+    return '-'
+  }
+  return formatDateTime(ms).slice(0, 16)
+}
+
 /** 时间戳 → datetime-local 输入框需要的 "YYYY-MM-DDTHH:mm" */
 export function toDatetimeLocal(ms) {
   if (!isFinite(ms)) {

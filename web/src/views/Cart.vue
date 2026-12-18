@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { request, refreshCartCount } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import { fen2yuan, clampQuantity } from '../utils'
 
 const router = useRouter()
@@ -244,7 +245,7 @@ function goCheckout() {
           :style="{ backgroundColor: coverColorOf(line) }"
           @click="goProduct(line)"
         >
-          <span>{{ line.productTitle }}</span>
+          <ProductGlyph :title="line.productTitle" :size="22" />
         </div>
 
         <div class="ct-main">

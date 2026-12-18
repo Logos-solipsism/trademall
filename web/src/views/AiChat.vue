@@ -242,6 +242,9 @@ const error = ref('')
 const listEl = ref(null)
 let seq = 0
 
+// 空会话时给的起手句：有可点的例子，比一句灰色占位更容易让人开口
+const suggestions = ['推荐一款降噪耳机', '200 元以内的桌面充电器', '适合小户型的扫地机器人']
+
 function nowText() {
   const d = new Date()
   const pad = function (n) {
@@ -420,6 +423,29 @@ async function send(text, opts) {
   }
 }
 
+/**
+ * 把回答里的 **粗体** 切成段给模板渲染。
+ * 只认成对的 **：配对不上（流式过程里刚吐出半个标记）就原样显示，不吞字。
+ */
+function splitBold(text) {
+  const raw = String(text || '')
+  const out = []
+  const re = /\*\*([\s\S]+?)\*\*/g
+  let last = 0
+  let m
+  while ((m = re.exec(raw))) {
+    if (m.index > last) {
+      out.push({ bold: false, text: raw.slice(last, m.index) })
+    }
+    out.push({ bold: true, text: m[1] })
+    last = m.index + m[0].length
+  }
+  if (last < raw.length) {
+    out.push({ bold: false, text: raw.slice(last) })
+  }
+  return out
+}
+
 /** 来源的展示文案：标题为空时退回「商品 #id」，而不是渲染成一个空白链接。 */
 function sourceLabel(source) {
   const title = String(source.title || '').trim()
@@ -470,7 +496,7 @@ function clearChat() {
 </script>
 
 <template>
-  <div class="page">
+  <div class="page page-narrow">
     <div class="page-head">
       <div>
         <h1 class="page-title">AI 导购</h1>
@@ -481,9 +507,20 @@ function clearChat() {
 
     <div class="card ac-card">
       <div ref="listEl" class="ac-list" @copy="onCopy">
-        <div v-if="messages.length === 0" class="empty">
-          <span class="empty-icon">🛍️</span>
-          说一句你想买什么，比如「推荐一双跑步鞋」
+        <div v-if="messages.length === 0" class="ac-welcome">
+          <h2 class="ac-welcome-title">想买点什么？</h2>
+          <p class="ac-welcome-sub">说出品类、预算或使用场景，我会先查在售商品再回答，给出的每一条都能点开核对。</p>
+          <div class="ac-suggests">
+            <button
+              v-for="s in suggestions"
+              :key="s"
+              class="ac-suggest"
+              type="button"
+              @click="send(s, null)"
+            >
+              {{ s }}
+            </button>
+          </div>
         </div>
 
         <div
@@ -492,37 +529,48 @@ function clearChat() {
           class="ac-line"
           :class="m.role === 'user' ? 'ac-line-user' : 'ac-line-bot'"
         >
-          <div class="ac-bubble" :class="m.role === 'user' ? 'ac-bubble-user' : 'ac-bubble-bot'">
-            {{ m.text }}<span v-if="m.streaming" class="ac-caret">▍</span>
-            <span class="ac-time">{{ m.time }}</span>
+          <div class="ac-col">
+            <div class="ac-bubble" :class="m.role === 'user' ? 'ac-bubble-user' : 'ac-bubble-bot'">
+              <template v-for="(seg, i) in splitBold(m.text)" :key="i">
+                <b v-if="seg.bold">{{ seg.text }}</b>
+                <template v-else>{{ seg.text }}</template>
+              </template>
+              <span v-if="m.streaming" class="ac-caret">▍</span>
+            </div>
+
+            <!-- 气泡下面的一行：来源胶囊 + 重新生成 + 时间。
+                 原来这三样直接排在 .ac-line（flex 行）里，与气泡并排，被挤成竖排；
+                 整体收进气泡下方的一条尾巴，时间也从气泡里挪出来（黑底上看不清）。 -->
+            <div class="ac-under">
+              <div
+                v-if="m.role === 'assistant' && !m.streaming && m.sources && m.sources.length"
+                class="ac-sources"
+              >
+                <span class="ac-sources-label">来源</span>
+                <router-link
+                  v-for="s in m.sources"
+                  :key="s.productId"
+                  class="ac-source"
+                  :to="'/product/' + s.productId"
+                >
+                  {{ sourceLabel(s) }}
+                </router-link>
+              </div>
+              <div class="ac-meta">
+                <span class="ac-time">{{ m.time }}</span>
+                <button
+                  v-if="m.role === 'assistant' && !m.streaming && m.regenFrom"
+                  class="ac-regen"
+                  type="button"
+                  :disabled="sending"
+                  title="这条回答不满意？让 AI 重新答一次"
+                  @click="regenerate(m)"
+                >
+                  重新生成
+                </button>
+              </div>
+            </div>
           </div>
-          <!-- 引用来源：来自后端从**工具返回**里提取的 id，不是模型自己标的，
-               所以点进去一定是个真实查过的商品。流式过程中不渲染（streaming 时不显示），
-               避免引用比答案先出现、又在中途变化。 -->
-          <div
-            v-if="m.role === 'assistant' && !m.streaming && m.sources && m.sources.length"
-            class="ac-sources"
-          >
-            <span class="ac-sources-label">来源</span>
-            <router-link
-              v-for="s in m.sources"
-              :key="s.productId"
-              class="ac-source"
-              :to="'/product/' + s.productId"
-            >
-              {{ sourceLabel(s) }}
-            </router-link>
-          </div>
-          <button
-            v-if="m.role === 'assistant' && !m.streaming && m.regenFrom"
-            class="ac-regen"
-            type="button"
-            :disabled="sending"
-            title="这条回答不满意？让 AI 重新答一次"
-            @click="regenerate(m)"
-          >
-            重新生成
-          </button>
         </div>
 
         <!-- 不再有「正在思考…」占位：assistant 气泡从第一条 delta 就开始渲染，
@@ -572,24 +620,26 @@ function clearChat() {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin: 4px 0 0 8px;
-  font-size: 13px;
+  margin: 0;
+  font-size: 12.5px;
 }
 
 .ac-sources-label {
-  color: var(--text-3);
+  color: var(--ink-3);
 }
 
 .ac-source {
-  padding: 1px 8px;
+  padding: 1px 9px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  color: var(--text-2);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
   text-decoration: none;
+  transition: border-color 0.15s, color 0.15s;
 }
 
 .ac-source:hover {
-  border-color: var(--brand);
-  color: var(--brand);
+  border-color: var(--ink);
+  color: var(--ink);
 }
 </style>

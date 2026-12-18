@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { request, refreshCartCount } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import { fen2yuan } from '../utils'
 
 const router = useRouter()
@@ -168,7 +169,7 @@ async function submit() {
         <div class="card">
           <div class="card-head">
             <span>收货地址</span>
-            <router-link class="fs-13" to="/addresses" style="color: var(--brand)">管理地址</router-link>
+            <router-link class="fs-13 link" to="/addresses">管理地址</router-link>
           </div>
           <div class="card-pad">
             <div v-if="addresses.length === 0" class="empty">
@@ -207,7 +208,7 @@ async function submit() {
             </div>
             <div v-for="line in selectedLines" :key="line.skuId" class="co-line">
               <div class="cover co-cover" :style="{ backgroundColor: coverColorOf(line) }">
-                <span>{{ line.productTitle }}</span>
+                <ProductGlyph :title="line.productTitle" :size="22" />
               </div>
               <div class="co-line-main">
                 <div class="co-line-title">{{ line.productTitle }}</div>

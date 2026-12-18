@@ -2,9 +2,19 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { request } from '../api'
+import ProductGlyph from '../components/ProductGlyph.vue'
 import { fen2yuan } from '../utils'
 
 const router = useRouter()
+
+// 搜索结果只有 id / title / minPrice / skuCount / score（后端 Hit 没有封面色），
+// 因此缩略图按 id 稳定地派生一个低饱和底色，让同一件商品每次搜到的颜色一致。
+const THUMB_COLORS = ['#c9d4e6', '#d8cfe6', '#c6dbd8', '#ecd9c4', '#e4cdd5', '#cfdcc4']
+
+function thumbColor(id) {
+  const n = Number(id) || 0
+  return THUMB_COLORS[Math.abs(n) % THUMB_COLORS.length]
+}
 
 const keyword = ref('')
 const loading = ref(false)
@@ -128,9 +138,12 @@ function onSale(item) {
             @click="openProduct(item)"
             @keyup.enter="openProduct(item)"
           >
+            <span class="as-thumb" :style="{ backgroundColor: thumbColor(item.id) }" aria-hidden="true">
+              <ProductGlyph :title="item.title" :size="22" />
+            </span>
             <div class="as-row-main">
               <div class="as-row-title">{{ item.title }}</div>
-              <div class="as-row-meta fs-13 text-3">
+              <div class="as-row-meta">
                 <span v-if="Number(item.skuCount) > 0">可选规格 {{ item.skuCount }} 种</span>
                 <span v-else>该商品下暂无在售规格</span>
               </div>
@@ -139,7 +152,7 @@ function onSale(item) {
               <span v-if="onSale(item)" class="price">
                 <span class="price-symbol">￥</span>{{ priceText(item) }}
               </span>
-              <span v-else class="badge badge-gray">暂无在售</span>
+              <span v-else class="badge badge-gray">暂无规格</span>
               <button class="btn btn-sm" type="button" @click.stop="openProduct(item)">
                 查看商品
               </button>

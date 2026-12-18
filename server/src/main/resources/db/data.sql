@@ -22,7 +22,7 @@ INSERT IGNORE INTO flash_activity
 VALUES
   (9001, 9001, 9001, '星野 X1 耳机 限时抢购', 39900, 100, 100, 1,
    DATE_SUB(NOW(), INTERVAL 1 HOUR), DATE_ADD(NOW(), INTERVAL 7 DAY), 1),
-  (9002, 9002, 9002, '云栖扫地机器人 限时抢购', 99900, 50, 50, 1,
+  (9002, 9004, 9002, '云栖扫地机器人 限时抢购', 99900, 50, 50, 1,
    DATE_SUB(NOW(), INTERVAL 1 HOUR), DATE_ADD(NOW(), INTERVAL 7 DAY), 1);
 
 -- 活动 9003：还有 2 分钟开始（用来演示「未开始不能抢」）

@@ -202,7 +202,7 @@ function fullAddress(item) {
                 <div class="ad-item-title">
                   {{ item.receiverName }}
                   <span class="fs-13 text-2 mono">{{ item.receiverPhone }}</span>
-                  <span v-if="item.isDefault === 1" class="badge badge-blue">默认</span>
+                  <span v-if="item.isDefault === 1" class="badge badge-ink">默认</span>
                 </div>
                 <div class="ad-item-line">{{ fullAddress(item) }}</div>
               </div>

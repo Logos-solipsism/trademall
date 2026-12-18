@@ -77,8 +77,11 @@ public class ActivityService {
         result.put("startTime", cached.startTime());
         result.put("endTime", cached.endTime());
         result.put("status", cached.status());
-        // 剩余库存实时读 Redis（未预热时回退数据库），不放进缓存
-        result.put("remainingStock", currentStock(cached.id(), cached.totalStock()));
+        // 剩余库存实时读 Redis（未预热时回退数据库），不放进缓存。
+        // 注意回退值必须是数据库的 available_stock，不能拿缓存的 totalStock 顶：
+        // 活动结束时库存 key 可能已不存在，用 totalStock 会把「已抢光 0/20」显示成「20/20」，
+        // 与列表页（那边回退 available_stock）自相矛盾。传 null 让 currentStock 去查库。
+        result.put("remainingStock", currentStock(cached.id(), null));
         result.put("serverTime", LocalDateTime.now().format(TIME_FORMAT));
         return result;
     }

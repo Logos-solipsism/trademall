@@ -1,7 +1,8 @@
 /* ============================================================
    TradeMall 限时抢购 · 全局样式
    极简高级白：白底 + 发丝线 + 单强调色（陶土红，只给紧迫与价格）
-   卡片不压阴影只留一线，标题紧字距大字阶；全部手写，不依赖 UI 组件库
+   卡片用 1px 发丝线 + 一层极浅常驻投影分层（否则贴在白底上像草图），
+   标题紧字距大字阶；全部手写，不依赖 UI 组件库
    ============================================================ */
 
 :root {
@@ -11,7 +12,7 @@
   --line: #e9e9ee;
   --line-soft: #f3f3f6;
   --surface: #ffffff;
-  --canvas: #fcfcfd;
+  --canvas: #f7f7f9;
   --accent: #b23a20;
   --accent-soft: #fbf2ee;
   --ok: #1a7a52;
@@ -165,7 +166,7 @@ textarea {
 .page {
   max-width: 1180px;
   margin: 0 auto;
-  padding: 40px 24px 88px;
+  padding: 44px 24px 96px;
 }
 
 .page-head {
@@ -176,17 +177,23 @@ textarea {
   margin-bottom: 28px;
 }
 
+/* 对话类页面把版心收窄：1180px 下一行字太长不便阅读，气泡也会拉成横条 */
+.page-narrow {
+  max-width: 920px;
+}
+
 .page-title {
-  font-size: 26px;
+  font-size: 30px;
   font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.2;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
 }
 
 .page-sub {
-  margin-top: 6px;
-  font-size: 13.5px;
+  margin-top: 8px;
+  font-size: 14px;
   color: var(--ink-3);
+  letter-spacing: 0.005em;
 }
 
 .section-title {
@@ -207,16 +214,37 @@ textarea {
   opacity: 0.5;
 }
 
+/* 卡片内部的标题是「字段组标签」，不是页级分区标题：
+   去掉前面的横线、缩字号，避免与外面的分区标题撞层级（商家后台双栏曾出现两个一样的破折号标题） */
+.card .section-title {
+  gap: 0;
+  margin-bottom: 16px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--ink-3);
+}
+
+.card .section-title::before {
+  display: none;
+}
+
 /* ---------------- 卡片 ---------------- */
 .card {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   overflow: hidden;
+  box-shadow: 0 1px 1px rgba(21, 21, 26, 0.02), 0 14px 30px -28px rgba(21, 21, 26, 0.35);
   transition: border-color 0.18s, box-shadow 0.2s, transform 0.18s;
 }
 
-.card + .card {
+/* 只给「同一列里竖着叠」的卡片拉开间距。
+   原来写成 .card + .card，结果把网格里第 2、3 列也顶了下去 —— 首行第一张比同排高 16px。
+   网格内部靠 gap 排版，绝不能命中。 */
+.page > .card + .card,
+.co-grid > div > .card + .card,
+.detail-grid > div > .card + .card {
   margin-top: 16px;
 }
 
@@ -253,9 +281,14 @@ textarea {
   border-color: #dedee4;
 }
 
-.btn:disabled {
-  opacity: 0.45;
-  cursor: default;
+/* 禁用态用中性浅灰，不靠 opacity 压暗：陶土红降透明度会变脏粉，是最像半成品的一处 */
+.btn:disabled,
+.btn-primary:disabled,
+.btn-danger:disabled {
+  background: #f2f2f4;
+  border-color: #ebebef;
+  color: #a3a3ab;
+  cursor: not-allowed;
 }
 
 .btn-primary {
@@ -350,6 +383,7 @@ textarea {
   min-height: 84px;
   padding: 10px 12px;
   line-height: 1.6;
+  resize: none;
 }
 
 .form-row {
@@ -365,12 +399,30 @@ textarea {
 }
 
 .input-color {
-  width: 44px;
+  width: 40px;
   height: 36px;
-  padding: 2px;
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: transparent;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  overflow: hidden;
+}
+
+.input-color::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.input-color::-webkit-color-swatch {
+  border: none;
+  border-radius: 5px;
+}
+
+.input-color::-moz-color-swatch {
+  border: none;
+  border-radius: 5px;
 }
 
 .input-with-color {
@@ -453,10 +505,17 @@ textarea {
   color: var(--ok);
 }
 
+/* 蓝徽章降饱和成灰蓝，不抢墨黑 + 陶土红的主色关系 */
 .badge-blue {
-  background: #f2f5fd;
-  border-color: #e4ebfa;
-  color: #2a4bb8;
+  background: #eff2f6;
+  border-color: #e0e5ec;
+  color: #3d4a5c;
+}
+
+.badge-ink {
+  background: var(--surface);
+  border-color: rgba(21, 21, 26, 0.16);
+  color: var(--ink-2);
 }
 
 .badge-orange {
@@ -499,6 +558,23 @@ textarea {
   font-size: 13px;
 }
 
+/* 抢购价是唯一的「紧迫色」落点：陶土红只给秒杀价与正在跑的倒计时 */
+.price-accent,
+.price-accent .price-symbol {
+  color: var(--accent);
+}
+
+.link {
+  color: var(--ink);
+  border-bottom: 1px solid rgba(21, 21, 26, 0.22);
+  padding-bottom: 1px;
+  transition: border-color 0.15s;
+}
+
+.link:hover {
+  border-bottom-color: var(--ink);
+}
+
 /* ---------------- 库存进度条 ---------------- */
 .progress {
   height: 3px;
@@ -518,6 +594,11 @@ textarea {
   background: var(--accent);
 }
 
+/* 抢购中的库存条与秒杀价同色：价格、进度条、倒计时一个色系，扫一眼就知道在抢 */
+.activity-card:not(.is-ended) .progress-bar {
+  background: var(--accent);
+}
+
 .stock-line {
   display: flex;
   align-items: center;
@@ -527,23 +608,39 @@ textarea {
   margin-bottom: 7px;
 }
 
-/* ---------------- 商品色块（留一层白纱，只透一点商品色） ---------------- */
+/* ---------------- 商品封面 ----------------
+   商品没有图片字段，只有主题色。早先直接把主题色铺满整块并在左下角压一行商品名：
+   高饱和色块 + 与下方标题重复的商品名，正是「玩具感 / 演示感」的来源。
+   现在主题色只做很淡的底色（白纱压到接近中性），中央放一枚品类线性图标，
+   商品名只在下方的标题里出现一次。 */
 .cover {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 18px 20px;
   color: var(--ink-2);
-  font-weight: 500;
-  letter-spacing: 1px;
   overflow: hidden;
+}
+
+.cover::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(255, 255, 255, 0.6) 100%),
+    radial-gradient(120% 95% at 8% 0%, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0) 62%);
 }
 
 .cover::after {
   content: "";
   position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.82));
+  right: -42px;
+  bottom: -52px;
+  width: 168px;
+  height: 168px;
+  border-radius: 50%;
+  border: 1px solid rgba(21, 21, 26, 0.06);
 }
 
 .cover > * {
@@ -551,29 +648,28 @@ textarea {
   z-index: 1;
 }
 
-.cover-text {
-  font-size: 12px;
-  padding: 0 24px;
-  text-align: center;
-  line-height: 1.6;
-  letter-spacing: 1.2px;
-  color: var(--ink-3);
+.cover .glyph {
+  color: rgba(21, 21, 26, 0.5);
 }
 
-.cover-badge {
-  position: absolute;
-  top: 12px;
-  left: 12px;
-  z-index: 1;
-  padding: 2px 10px;
-  border: 1px solid rgba(21, 21, 26, 0.07);
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 16px;
-  letter-spacing: 0.2px;
-  background: rgba(255, 255, 255, 0.9);
-  color: var(--ink-2);
-  font-weight: 500;
+/* 缩略封面（购物车 / 订单 / 结算）：尺寸小，同样只放图标 */
+.ct-cover,
+.order-cover,
+.co-cover {
+  padding: 0;
+  color: rgba(21, 21, 26, 0.5);
+}
+
+.ct-cover::after,
+.order-cover::after,
+.co-cover::after {
+  display: none;
+}
+
+.ct-cover::before,
+.order-cover::before,
+.co-cover::before {
+  background: rgba(255, 255, 255, 0.7);
 }
 
 /* ---------------- 活动卡片列表 ---------------- */
@@ -587,6 +683,10 @@ textarea {
 
 .toolbar .input {
   width: 260px;
+}
+
+.toolbar-count {
+  margin-left: auto;
 }
 
 .grid-activities {
@@ -604,6 +704,24 @@ textarea {
   border-color: #d8d8de;
   box-shadow: 0 14px 34px -18px rgba(21, 21, 26, 0.22);
   transform: translateY(-2px);
+}
+
+/* 已结束场次整体降权：封面去饱和 + 卡片文字压灰，与「抢购中」一眼分开 */
+.activity-card.is-ended .cover {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.86), rgba(255, 255, 255, 0.74));
+}
+
+.activity-card.is-ended .cover .glyph {
+  color: rgba(21, 21, 26, 0.28);
+}
+
+.activity-card.is-ended .activity-name,
+.activity-card.is-ended .price {
+  color: var(--ink-3);
+}
+
+.activity-card.is-ended .progress-bar {
+  background: #cfcfd6;
 }
 
 .activity-card .cover {
@@ -655,40 +773,65 @@ textarea {
   font-weight: 600;
 }
 
-/* ---------------- 活动详情 ---------------- */
+.countdown.urgent {
+  color: var(--accent);
+}
+
+/* ---------------- 活动详情 ----------------
+   左右两卡拉齐底边：封面卡片用 flex 撑满，右边信息区多高、左侧封面就多高。
+   早先 align-items:start + 固定 320px 封面，左卡比右卡矮一截，页面下半屏留一大块空。 */
 .detail-grid {
   display: grid;
   grid-template-columns: 400px 1fr;
   gap: 32px;
-  align-items: start;
+  align-items: stretch;
+}
+
+.detail-grid > .card {
+  display: flex;
+  flex-direction: column;
 }
 
 .detail-cover {
-  height: 320px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-}
-
-.detail-cover .cover-text {
-  font-size: 16px;
-  letter-spacing: 2px;
+  flex: 1;
+  min-height: 320px;
 }
 
 .info-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 40px;
-  margin: 20px 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 32px;
+  margin: 20px 0 4px;
+  padding: 16px 18px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--canvas);
 }
 
 .info-item {
+  min-width: 0;
   font-size: 12.5px;
   color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.info-item em {
+  display: block;
+  font-style: normal;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--ink-3);
+  margin-bottom: 3px;
 }
 
 .info-item b {
+  display: block;
   color: var(--ink);
   font-weight: 500;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .buy-panel {
@@ -813,12 +956,18 @@ textarea {
   font-weight: 600;
 }
 
-/* ---------------- 商家后台 ---------------- */
+/* ---------------- 商家后台 ----------------
+   两栏各自按内容收高（align-items:start）：右边商品只有 3 行时，把它拉伸到和左边表单一样高
+   会在右卡下半截留出一大块纯白空洞，比底边不齐更扎眼。顶边仍然严格对齐。 */
 .merchant-grid {
   display: grid;
   grid-template-columns: 380px 1fr;
   gap: 24px;
   align-items: start;
+}
+
+.merchant-grid > .card {
+  min-width: 0;
 }
 
 .merchant-section + .merchant-section {
@@ -838,11 +987,17 @@ textarea {
 }
 
 .swatch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: 30px;
   height: 30px;
   border: 1px solid var(--line);
   border-radius: 7px;
   flex: none;
+  color: rgba(21, 21, 26, 0.5);
+  /* 和前台封面同一层白纱：列表里的小色块不再高饱和刺眼 */
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.52), rgba(255, 255, 255, 0.72));
 }
 
 .list-row-main {
@@ -947,38 +1102,105 @@ table.data-table tr:last-child td {
   }
 }
 
-/* ---------------- 登录页 ---------------- */
+/* ---------------- 登录页 ----------------
+   登录页没有顶部导航（未登录时导航栏不显示），所以单独给一条品牌顶栏，
+   否则一张卡片孤零零浮在白底上，像没有上下文的弹窗。 */
 .login-wrap {
   min-height: 100vh;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--surface);
-  padding: 40px 20px;
+  flex-direction: column;
+  background: var(--canvas);
+  padding: 0 20px 40px;
 }
 
+.login-top {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 22px 0 10px;
+}
+
+/* 登录卡片做成左右两栏：宽屏下只有一张 400px 小卡片会显得四周全是空白，
+   左栏放品牌与卖点，右栏才是表单——页面有了视觉重心，也不需要在表单里塞说明。 */
 .login-card {
-  width: 400px;
+  width: 880px;
+  max-width: 100%;
+  margin: auto;
+  display: grid;
+  grid-template-columns: 380px 1fr;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 36px 34px 30px;
-  box-shadow: 0 24px 60px -30px rgba(21, 21, 26, 0.18);
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 30px 70px -40px rgba(21, 21, 26, 0.25);
+}
+
+.login-aside {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 28px;
+  padding: 44px 36px 40px;
+  background: var(--ink);
+  color: #fff;
+}
+
+.login-aside-eyebrow {
+  font-size: 11.5px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.login-aside h1 {
+  margin-top: 16px;
+  font-size: 32px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
+}
+
+.login-aside-sub {
+  margin-top: 16px;
+  font-size: 13px;
+  line-height: 1.8;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.login-aside-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.login-aside-list li {
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.login-form {
+  padding: 40px 38px 34px;
+  min-width: 0;
 }
 
 .login-brand {
   text-align: left;
-  margin-bottom: 26px;
+  margin-bottom: 22px;
 }
 
-.login-brand h1 {
-  font-size: 24px;
+.login-brand h2 {
+  font-size: 19px;
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
 }
 
 .login-brand p {
-  margin-top: 8px;
+  margin-top: 6px;
   font-size: 13px;
   color: var(--ink-3);
   line-height: 1.6;
@@ -1015,11 +1237,14 @@ table.data-table tr:last-child td {
 }
 
 .login-foot {
-  margin-top: 20px;
-  font-size: 11.5px;
-  color: var(--ink-3);
+  margin: 18px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f5f8;
+  font-size: 12px;
+  color: var(--ink-2);
   text-align: left;
-  line-height: 1.8;
+  line-height: 1.7;
 }
 
 /* ---------------- 工具类 ---------------- */
@@ -1564,6 +1789,28 @@ table.data-table tr:last-child td {
   transition: background 0.15s;
 }
 
+/* 缩略色块：后端 Hit 不带封面色，按商品 id 派生一个稳定低饱和色，同款每次颜色一致 */
+.as-thumb {
+  flex: none;
+  width: 46px;
+  height: 46px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 600;
+  color: rgba(21, 21, 26, 0.55);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0.1));
+  border: 1px solid rgba(21, 21, 26, 0.06);
+}
+
+.as-row-side {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .as-row:last-child {
   border-bottom: none;
 }
@@ -1621,7 +1868,7 @@ table.data-table tr:last-child td {
 
 .ac-line {
   display: flex;
-  margin-bottom: 20px;
+  margin-bottom: 24px;
 }
 
 .ac-line:last-child {
@@ -1636,13 +1883,31 @@ table.data-table tr:last-child td {
   justify-content: flex-start;
 }
 
-.ac-bubble {
+/* 一条消息 = 气泡 + 气泡下方的尾巴（来源 / 时间 / 重新生成）。
+   宽度限制放在列容器上：气泡与尾巴同宽对齐，不再各自为政。 */
+.ac-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   max-width: 74%;
+}
+
+.ac-line-user .ac-col {
+  align-items: flex-end;
+}
+
+.ac-bubble {
   padding: 12px 16px;
   border-radius: 14px;
   font-size: 14px;
-  line-height: 1.7;
-  white-space: prewrap;
+  line-height: 1.75;
+  /* 原来是 prewrap（不是合法值，整条声明被浏览器丢弃）：模型回答里的换行全被吃掉，挤成一段 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ac-bubble b {
+  font-weight: 600;
 }
 
 .ac-bubble-user {
@@ -1657,10 +1922,27 @@ table.data-table tr:last-child td {
   border-radius: 14px 14px 14px 4px;
 }
 
+.ac-under {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.ac-line-user .ac-under {
+  align-items: flex-end;
+}
+
+.ac-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .ac-time {
-  margin-top: 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
 }
 
 .ac-caret {
@@ -1691,6 +1973,51 @@ table.data-table tr:last-child td {
   }
 }
 
+.ac-welcome {
+  margin: auto;
+  max-width: 480px;
+  padding: 24px 0 32px;
+  text-align: center;
+}
+
+.ac-welcome-title {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.ac-welcome-sub {
+  margin-top: 10px;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--ink-3);
+}
+
+.ac-suggests {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.ac-suggest {
+  padding: 7px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.ac-suggest:hover {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: #fff;
+}
+
 .ac-typing {
   font-size: 12.5px;
   color: var(--ink-3);
@@ -1713,9 +2040,9 @@ table.data-table tr:last-child td {
 
 .ac-input {
   flex: 1;
-  min-height: 44px;
+  min-height: 52px;
   max-height: 140px;
-  padding: 10px 14px;
+  padding: 13px 15px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
@@ -1723,6 +2050,7 @@ table.data-table tr:last-child td {
   font-size: 14px;
   line-height: 1.6;
   outline: none;
+  resize: none;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
@@ -1735,8 +2063,8 @@ table.data-table tr:last-child td {
 .ac-send,
 .ac-stop {
   flex: none;
-  height: 44px;
-  padding: 0 20px;
+  height: 52px;
+  padding: 0 22px;
   border: none;
   border-radius: 12px;
   background: var(--ink);
@@ -1761,11 +2089,12 @@ table.data-table tr:last-child td {
 .ac-regen {
   background: none;
   border: none;
-  padding: 4px 0;
+  padding: 0;
   text-align: left;
-  font-size: 12.5px;
+  font-size: 11.5px;
   color: var(--ink-3);
   cursor: pointer;
+  transition: color 0.15s;
 }
 
 .ac-regen:hover:not(:disabled) {
@@ -1773,8 +2102,8 @@ table.data-table tr:last-child td {
 }
 
 .ac-regen:disabled {
-  opacity: 0.45;
-  cursor: default;
+  color: #c8c8d0;
+  cursor: not-allowed;
 }
 
 .ac-sources {
@@ -1782,7 +2111,6 @@ table.data-table tr:last-child td {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 10px;
 }
 
 .ac-sources-label {
@@ -1793,10 +2121,25 @@ table.data-table tr:last-child td {
 }
 
 .ac-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 2px 10px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
   color: var(--ink-2);
   font-size: 11.5px;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.ac-source::after {
+  content: "↗";
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.ac-source:hover {
+  border-color: var(--ink);
+  color: var(--ink);
 }
