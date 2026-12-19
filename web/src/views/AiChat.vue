@@ -496,7 +496,7 @@ function clearChat() {
 </script>
 
 <template>
-  <div class="page page-narrow">
+  <div class="page pilot-page">
     <div class="page-head">
       <div>
         <h1 class="page-title">AI 导购</h1>
@@ -531,7 +531,7 @@ function clearChat() {
         >
           <div class="ac-col">
             <div class="ac-bubble" :class="m.role === 'user' ? 'ac-bubble-user' : 'ac-bubble-bot'">
-              <template v-for="(seg, i) in splitBold(m.text)" :key="i">
+              <template v-for="(seg, i) in (m.role === 'assistant' ? splitBold(m.text) : [{ text: m.text, bold: false }])" :key="i">
                 <b v-if="seg.bold">{{ seg.text }}</b>
                 <template v-else>{{ seg.text }}</template>
               </template>
@@ -542,20 +542,6 @@ function clearChat() {
                  原来这三样直接排在 .ac-line（flex 行）里，与气泡并排，被挤成竖排；
                  整体收进气泡下方的一条尾巴，时间也从气泡里挪出来（黑底上看不清）。 -->
             <div class="ac-under">
-              <div
-                v-if="m.role === 'assistant' && !m.streaming && m.sources && m.sources.length"
-                class="ac-sources"
-              >
-                <span class="ac-sources-label">来源</span>
-                <router-link
-                  v-for="s in m.sources"
-                  :key="s.productId"
-                  class="ac-source"
-                  :to="'/product/' + s.productId"
-                >
-                  {{ sourceLabel(s) }}
-                </router-link>
-              </div>
               <div class="ac-meta">
                 <span class="ac-time">{{ m.time }}</span>
                 <button
@@ -571,6 +557,17 @@ function clearChat() {
               </div>
             </div>
           </div>
+          <aside
+            v-if="m.role === 'assistant' && !m.streaming && m.sources && m.sources.length"
+            class="pilot-sources"
+            aria-label="这条回答查到的商品"
+          >
+            <p class="pilot-kicker">商品依据</p>
+            <p class="pilot-caption">工具查到的商品，是否推荐以回答为准。</p>
+            <router-link v-for="s in m.sources" :key="s.productId" class="pilot-source" :to="'/product/' + s.productId">
+              <span>{{ sourceLabel(s) }}</span><span aria-hidden="true">→</span>
+            </router-link>
+          </aside>
         </div>
 
         <!-- 不再有「正在思考…」占位：assistant 气泡从第一条 delta 就开始渲染，
@@ -614,6 +611,19 @@ function clearChat() {
 </template>
 
 <style scoped>
+.pilot-page { max-width: 1180px; }
+.pilot-page .ac-card { border-top: 3px solid #343762; }
+.pilot-page .ac-line-bot { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.pilot-page .ac-line-bot:has(.pilot-sources) { grid-template-columns: minmax(0, 1fr) minmax(200px, 29%); }
+.pilot-page .ac-line-bot .ac-col { max-width: none; }
+.pilot-page .ac-bubble-bot { background: #f7f7fd; border: 1px solid #e0e2f2; }
+.pilot-sources { min-width: 0; padding: 14px; border: 1px solid #eae1d8; background: #fffbf6; border-radius: 14px; }
+.pilot-kicker { color: #38345e; font-size: 14px; font-weight: 750; }
+.pilot-caption { color: #5d5867; font-size: 12px; margin: 4px 0 12px; }
+.pilot-source { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; margin-top: 7px; background: #fff; border: 1px solid #e2dce7; border-radius: 8px; color: #38345e; font-size: 13px; overflow-wrap: anywhere; }
+.pilot-source:hover { background: #eeedfa; border-color: #a7a1c8; }
+@media (max-width: 720px) { .pilot-page .ac-line-bot:has(.pilot-sources) { grid-template-columns: minmax(0, 1fr); } .pilot-page .ac-list { padding-inline: 12px; } }
+
 /* 引用来源：样式从简——它只是答案的脚注，抢了正文的注意力就是喧宾夺主 */
 .ac-sources {
   display: flex;

@@ -69,7 +69,7 @@
 
 <p align="center"><img src="docs/screenshots/trademall-01-login.png" width="900"></p>
 
-**抢购专区** — 秒杀活动列表，按开始时间分区展示；每张卡片带状态角标与倒计时
+**抢购专区** — 首屏展示一场正在进行且有库存的主推活动，突出抢购价、倒计时和详情入口。
 
 <p align="center"><img src="docs/screenshots/trademall-02-activities.png" width="900"></p>
 
@@ -81,7 +81,7 @@
 
 <p align="center"><img src="docs/screenshots/trademall-04-products.png" width="900"></p>
 
-**AI 导购** — `/api/ai/chat` 流式回答，走 Java 签 `X-Internal-Ticket` 转发到独立 Python 服务；底部「来源」胶囊由工具实际返回的商品生成
+**AI 导购** — 流式回答旁边展示「商品依据」，列出工具查到的商品，可点击进入详情；是否推荐以回答为准。
 
 <p align="center"><img src="docs/screenshots/trademall-05-ai-chat.png" width="900"></p>
 
