@@ -263,7 +263,7 @@ cd server && mvn -o test
 cd web && npm run build
 ```
 
-后端实测 667 个单元测试通过（`mvn -o test`，72 个测试文件 / 72 个 surefire XML 报告，0 失败、0 错误、0 跳过；绝大多数是纯 JUnit 5 + Mockito，另有 2 个 `@SpringBootTest` 文件：`OpenApiDocumentTest` 与 `AgentHttpContractTest`，均不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（45 个模块，实测）。
+后端实测 673 个单元测试通过（`mvn -o test`，72 个测试文件 / 72 个 surefire XML 报告，0 失败、0 错误、0 跳过；绝大多数是纯 JUnit 5 + Mockito，另有 2 个 `@SpringBootTest` 文件：`OpenApiDocumentTest` 与 `AgentHttpContractTest`，均不需要 MySQL / Redis / RocketMQ），前端 `npm run build` 构建通过（45 个模块，实测）。
 
 其中收藏数的并发正确性由三条不变量用例钉住：并发重复收藏 10 次只能有 1 行且计数只加 1；并发收藏+取消交错后计数恒等于真实行数；并发取消只成功一次且计数恰好回到 0（`FavoriteServiceTest`）。只 verify 一次 `increaseFavoriteCount` 证明不了这三条，所以那里用带真实并发语义的内存替身（`putIfAbsent` 模拟唯一索引、原子读改写模拟条件 UPDATE）跑真线程。
 
@@ -379,7 +379,7 @@ docker-compose up -d
 
 ### 🚦 缓存与限流
 
-- 缓存：活动详情使用 Redis 位图布隆过滤器先挡高基数随机无效 ID，再用 30 秒空值缓存吸收重复无效 ID；正常命中走逻辑过期，更新走延迟双删（`cache` 模块与 `cache_sync_task` 表）。布隆过滤器只做性能优化：Redis 位图缺失或不可用时自动放行到原缓存/数据库路径，避免误拒新活动。
+- 缓存：活动详情使用 Redis 位图布隆过滤器先挡高基数随机无效 ID，再用 30 秒空值缓存吸收重复无效 ID；正常命中走逻辑过期，更新走延迟双删（`cache` 模块与 `cache_sync_task` 表）。布隆过滤器只做性能优化：Redis 位图缺失或不可用时自动放行到原缓存/数据库路径，避免误拒新活动。延迟双删失败会落补偿任务，MQ 重试之外由定时任务每轮最多处理 100 条 PENDING/FAILED 任务；删除成功才标 SUCCESS，失败保留 FAILED 并累加重试次数，状态回写带条件避免覆盖其他执行结果。定时扫描没有分布式租约，多实例可能重复执行幂等删除，任务状态仍以条件更新保护。
 - 限流与黑名单：滑动窗口 Lua 脚本，超阈值临时封禁 IP。
 
 ### 🛒 商品、购物车与地址

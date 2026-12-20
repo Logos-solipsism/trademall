@@ -6,7 +6,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.stereotype.Component;
 
-/** MQ 侧业务指标：消费耗时/结果、死信条数。 */
+/** MQ 侧业务指标：消费耗时/结果、死信条数。埋点失败不能影响消费、重试或死信处理。 */
 @Component
 public class MqMetrics {
 
@@ -19,7 +19,11 @@ public class MqMetrics {
     }
 
     public Timer.Sample start() {
-        return Timer.start(registry);
+        try {
+            return Timer.start(registry);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     /**
@@ -31,18 +35,24 @@ public class MqMetrics {
         if (sample == null) {
             return;
         }
-        sample.stop(Timer.builder(MetricsNames.MQ_CONSUME)
-                .tag(MetricsNames.TAG_TOPIC, orUnknown(topic))
-                .tag(MetricsNames.TAG_GROUP, orUnknown(group))
-                .tag(MetricsNames.TAG_RESULT, orUnknown(result))
-                .register(registry));
+        try {
+            sample.stop(Timer.builder(MetricsNames.MQ_CONSUME)
+                    .tag(MetricsNames.TAG_TOPIC, orUnknown(topic))
+                    .tag(MetricsNames.TAG_GROUP, orUnknown(group))
+                    .tag(MetricsNames.TAG_RESULT, orUnknown(result))
+                    .register(registry));
+        } catch (RuntimeException ignored) {
+        }
     }
 
     public void recordDlq(String topic) {
-        Counter.builder(MetricsNames.MQ_DLQ)
-                .tag(MetricsNames.TAG_TOPIC, orUnknown(topic))
-                .register(registry)
-                .increment();
+        try {
+            Counter.builder(MetricsNames.MQ_DLQ)
+                    .tag(MetricsNames.TAG_TOPIC, orUnknown(topic))
+                    .register(registry)
+                    .increment();
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private static String orUnknown(String value) {

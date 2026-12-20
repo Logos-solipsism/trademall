@@ -7,7 +7,7 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 
-/** 缓存删除补偿任务：删缓存失败时落一条记录，交给 MQ 消费者重试。 */
+/** 缓存删除补偿任务：删缓存失败时落一条记录，由 MQ 消费者和定时兜底任务重试。 */
 @Data
 @TableName("cache_sync_task")
 public class CacheSyncTask {
