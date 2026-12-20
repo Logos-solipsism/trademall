@@ -15,6 +15,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -39,6 +41,7 @@ public class ActivityService {
     private final RedisCacheClient cacheClient;
     private final CacheEvictService cacheEvictService;
     private final SeckillStockService stockService;
+    private final ActivityBloomFilter activityBloomFilter;
 
     @Value("${trademall.cache.activity-logic-expire-seconds:60}")
     private long activityLogicExpireSeconds;
@@ -55,6 +58,9 @@ public class ActivityService {
 
     /** 活动详情：走逻辑过期缓存，缓存未命中或逻辑过期都会自动回源 */
     public Map<String, Object> detail(Long activityId) {
+        if (!activityBloomFilter.mightContain(activityId)) {
+            throw new BizException("活动不存在");
+        }
         ActivityCacheVO cached = cacheClient.getWithLogicExpire(
                 ActivityCacheKeys.detail(activityId),
                 ActivityCacheVO.class,
@@ -88,6 +94,9 @@ public class ActivityService {
 
     /** 抢购前校验用的活动信息（直接读缓存对象，避免重复组装 Map） */
     public ActivityCacheVO detailForSeckill(Long activityId) {
+        if (!activityBloomFilter.mightContain(activityId)) {
+            return null;
+        }
         return cacheClient.getWithLogicExpire(
                 ActivityCacheKeys.detail(activityId),
                 ActivityCacheVO.class,
@@ -142,6 +151,7 @@ public class ActivityService {
         activity.setCreateTime(LocalDateTime.now());
         activity.setUpdateTime(LocalDateTime.now());
         activityMapper.insert(activity);
+        registerBloomAfterCommit(activity.getId());
 
         prepareStock(activity.getId());
         log.info("商家创建活动活动 id={}, 库存={}", activity.getId(), totalStock);
@@ -247,6 +257,20 @@ public class ActivityService {
         item.put("endTime", activity.getEndTime().format(TIME_FORMAT));
         item.put("status", activity.getStatus());
         return item;
+    }
+
+    /** 事务提交后再注册，避免回滚活动残留在过滤器中，也避免并发读先看到未提交数据。 */
+    private void registerBloomAfterCommit(Long activityId) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            activityBloomFilter.register(activityId);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                activityBloomFilter.register(activityId);
+            }
+        });
     }
 
     private Long requireUserId() {

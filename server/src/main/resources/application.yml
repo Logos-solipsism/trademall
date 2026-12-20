@@ -78,6 +78,10 @@ trademall:
     activity-logic-expire-seconds: 60
     # 空值缓存 TTL（秒）：防止不存在的活动反复打到数据库
     null-value-ttl-seconds: 30
+    # 活动详情布隆过滤器：只拦确定不存在的 ID；Redis 异常时自动降级到缓存回源
+    activity-bloom-key: activity:detail:bloom:v1
+    activity-bloom-bits: 16777216
+    activity-bloom-hashes: 4
     # 延迟双删的延迟时间（秒）：更新库并删缓存后再延迟删一次，
     # 清掉并发读请求可能回填的旧值。RocketMQ 最小档位是 1 秒，所以这里按秒配
     double-delete-delay-seconds: 5

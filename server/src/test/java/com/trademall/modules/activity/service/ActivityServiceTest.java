@@ -39,10 +39,12 @@ class ActivityServiceTest {
     private final FlashActivityMapper activityMapper = mock(FlashActivityMapper.class);
     private final CacheEvictService cacheEvictService = mock(CacheEvictService.class);
     private final SeckillStockService stockService = mock(SeckillStockService.class);
+    private final ActivityBloomFilter bloomFilter = mock(ActivityBloomFilter.class);
 
     private ActivityService service() {
+        org.mockito.Mockito.when(bloomFilter.mightContain(anyLong())).thenReturn(true);
         return new ActivityService(activityMapper, mock(ProductMapper.class),
-                mock(RedisCacheClient.class), cacheEvictService, stockService);
+                mock(RedisCacheClient.class), cacheEvictService, stockService, bloomFilter);
     }
 
     private FlashActivity activity(int totalStock, int availableStock) {
@@ -94,12 +96,24 @@ class ActivityServiceTest {
         when(cacheClient.<ActivityCacheVO>getWithLogicExpire(anyString(), eq(ActivityCacheVO.class), anyLong(), any()))
                 .thenReturn(cached);
         when(stockService.currentStock(eq(9001L), anyInt())).thenReturn(0);
+        when(bloomFilter.mightContain(anyLong())).thenReturn(true);
         ActivityService service = new ActivityService(activityMapper, mock(ProductMapper.class),
-                cacheClient, cacheEvictService, stockService);
+                cacheClient, cacheEvictService, stockService, bloomFilter);
 
         assertEquals(0, service.detail(9001L).get("remainingStock"));
         verify(stockService).currentStock(9001L, 0);
         verify(stockService, never()).currentStock(9001L, 20);
+    }
+
+    @Test
+    @DisplayName("布隆过滤器确定不存在时直接拒绝，不回源缓存或数据库")
+    void bloomMissRejectsBeforeCacheLookup() {
+        when(bloomFilter.mightContain(99999L)).thenReturn(false);
+        ActivityService service = new ActivityService(activityMapper, mock(ProductMapper.class),
+                mock(RedisCacheClient.class), cacheEvictService, stockService, bloomFilter);
+
+        assertThrows(BizException.class, () -> service.detail(99999L));
+        verify(activityMapper, never()).selectById(99999L);
     }
 
     @Test
